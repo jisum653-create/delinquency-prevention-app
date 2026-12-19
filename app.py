@@ -278,10 +278,8 @@ if page == PAGES[0]:
     a, b = st.columns([1.4, 1])
     with a:
         up = st.file_uploader("CSV 또는 엑셀 파일", type=["csv", "xlsx", "xls"])
-        if up is not None:
-            data = up.getvalue()
-            if st.session_state.get("train_bytes") != data:
-                st.session_state.update(train_bytes=data, train_name=up.name, target=None, trained_key=None)
+        if up is not None and st.session_state.get("train_up_id") != up.file_id:   # 새로 올린 파일일 때만 반영
+            st.session_state.update(train_bytes=up.getvalue(), train_name=up.name, target=None, trained_key=None, train_up_id=up.file_id)
     with b:
         st.write("파일이 없다면 예시 데이터로 시작할 수 있습니다.")
         if st.button("예시 데이터로 시작 (대만 신용카드 고객 30,000명)", width="stretch"):
@@ -297,7 +295,9 @@ if page == PAGES[0]:
         try:
             raw = read_bytes(st.session_state["train_bytes"], st.session_state["train_name"])
         except Exception as e:
-            st.error(f"파일을 읽을 수 없습니다. CSV나 엑셀 형식인지 확인해 주세요. ({e})")
+            st.error("파일을 읽을 수 없습니다. CSV나 엑셀 형식인지, 파일이 손상되지 않았는지 확인해 주세요.")
+            with st.expander("자세한 오류 내용 (전산 담당자용)"):
+                st.code(str(e))
             st.stop()
         st.divider()
         st.markdown(f"#### 파일 점검: {st.session_state['train_name']}")
@@ -339,7 +339,11 @@ if page == PAGES[0]:
                 ("PAY_AMT1~6", "월별 상환액", "1 = 가장 최근 달에 낸 금액 … 6 = 5개월 전"),
                 (tgt, "정답", "1 = 다음 달 연체 발생, 0 = 정상 납부"),
             ], columns=["열", "의미", "값 설명"]))
-        st.success("데이터 준비가 끝났습니다. 왼쪽에서 **2. 데이터 탐색**으로 이동해 주세요.")
+        if core.enough_data(clean, tgt):
+            st.success("데이터 준비가 끝났습니다. 왼쪽에서 **2. 데이터 탐색**으로 이동해 주세요.")
+        else:
+            st.error(f"이 파일로는 학습할 수 없습니다. {core.NEED_MSG} "
+                     f"지금은 고객 {len(clean):,}명(연체 {int(clean[tgt].sum()):,}명, 정상 {int((clean[tgt] == 0).sum()):,}명)입니다.")
 
 
 # ══════════════════════════════════════════════════════════════
@@ -719,8 +723,8 @@ elif page == PAGES[5]:
         a, b = st.columns([1.4, 1])
         with a:
             up = st.file_uploader("이번 달 고객 파일 (CSV 또는 엑셀)", type=["csv", "xlsx", "xls"], key="month_up")
-            if up is not None:
-                st.session_state.update(month_bytes=up.getvalue(), month_name=up.name)
+            if up is not None and st.session_state.get("month_up_id") != up.file_id:   # 새로 올린 파일일 때만 반영
+                st.session_state.update(month_bytes=up.getvalue(), month_name=up.name, month_up_id=up.file_id)
         with b:
             st.write("파일이 없다면 예시로 확인할 수 있습니다.")
             if st.button("예시: 이번 달 고객 1,000명", width="stretch"):
