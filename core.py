@@ -446,19 +446,11 @@ def watch_segments(F: pd.DataFrame, y: pd.Series) -> pd.DataFrame:
 # 10. 전체 실행: 학습(train_all)과 의사결정(decide)을 나눔
 #     비용 가정을 바꿔도 모형을 다시 학습할 필요가 없기 때문
 # ══════════════════════════════════════════════════════════════
-NEED_MSG = "학습하려면 정답이 0과 1로 모두 들어 있는 고객이 500명 이상(연체·정상 각각 50명 이상) 필요합니다."
-
-
-def enough_data(df: pd.DataFrame, target: str) -> bool:
-    """학습·검증·평가로 나눠도 각 세트에 연체 고객이 남을 만큼 데이터가 있는지 확인."""
-    return len(df) >= 500 and df[target].nunique() == 2 and df[target].value_counts().min() >= 50
-
-
 def prepare(raw: pd.DataFrame, target: str) -> dict:
     """분할 → 전처리(대체값·표준화 값은 학습용에서만 학습). 모형 학습 전 단계까지."""
     df, lack, log = clean_rows(raw, target)
-    if not enough_data(df, target):
-        raise ValueError(NEED_MSG)
+    if len(df) < 500 or df[target].nunique() < 2 or df[target].value_counts().min() < 50:
+        raise ValueError("학습하려면 정답이 0과 1로 모두 들어 있는 고객이 500명 이상(연체·정상 각각 50명 이상) 필요합니다.")
     R_tr, R_va, R_te, y_tr, y_va, y_te = split_data(df, target)        # 원본 열 그대로 분할
     fill = fit_imputer(R_tr)                                           # 대체값은 학습용에서만
     parts, filled = {}, {}

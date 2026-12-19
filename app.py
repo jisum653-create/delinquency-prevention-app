@@ -339,10 +339,11 @@ if page == PAGES[0]:
                 ("PAY_AMT1~6", "월별 상환액", "1 = 가장 최근 달에 낸 금액 … 6 = 5개월 전"),
                 (tgt, "정답", "1 = 다음 달 연체 발생, 0 = 정상 납부"),
             ], columns=["열", "의미", "값 설명"]))
-        if core.enough_data(clean, tgt):
+        try:      # 분할과 전처리를 미리 실행해 학습할 수 있는 데이터인지 확인(결과는 저장되어 다음 단계에서 다시 씀)
+            prep_cached(st.session_state["train_bytes"], st.session_state["train_name"], tgt)
             st.success("데이터 준비가 끝났습니다. 왼쪽에서 **2. 데이터 탐색**으로 이동해 주세요.")
-        else:
-            st.error(f"이 파일로는 학습할 수 없습니다. {core.NEED_MSG} "
+        except Exception as e:
+            st.error(f"이 파일로는 학습할 수 없습니다. {e} "
                      f"지금은 고객 {len(clean):,}명(연체 {int(clean[tgt].sum()):,}명, 정상 {int((clean[tgt] == 0).sum()):,}명)입니다.")
 
 
