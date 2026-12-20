@@ -2,13 +2,15 @@
 연체 예방 우선관리 - 웹앱 (app.py)
 
 저축은행 여신 사후관리 담당자가 고객 파일을 올리면
- ① 학습용 데이터에서 변수별 연체율을 탐색하고
- ② 세 모형(로지스틱 회귀·의사결정나무·신경망)을 같은 조건에서 학습·비교하고
- ③ 연락 비용과 막을 수 있는 손실을 돈으로 계산해
- ④ 이번 달 누구에게 문자를 보내고 누구에게 담당자가 개별 안내할지 명단을 만든다.
+ ① 학습용 데이터에서 변수별 분포와 연체율을 탐색하고
+ ② 전처리 내용과 모형에 넣을 변수를 확인·조정하고
+ ③ 세 모형(로지스틱 회귀·의사결정나무·신경망)을 같은 조건에서 학습·비교하고
+ ④ 연락 비용과 막을 수 있는 손실을 돈으로 계산해
+ ⑤ 이번 달 누구에게 문자를 보내고 누구에게 담당자가 개별 안내할지 명단을 만든다.
 
-분석 로직은 core.py에 있고, 이 파일은 화면만 담당한다. 분석 순서와 판단 근거는
-분석 검증 노트북(연체예방_분석검증.ipynb)과 같다.
+분석 로직은 engine.py에 있고, 이 파일은 화면만 담당한다. 분석 순서와 판단 근거는
+분석 검증 노트북(연체예방_분석검증.ipynb)과 같다. 분할 비율과 입력 변수의 기본값은
+노트북에서 정한 값(6:2:2, 14개)이며, 사용자가 바꾸면 같은 절차로 다시 계산한다.
 
 실행: streamlit run app.py   (접속 비밀번호: kmis)
 """
@@ -21,32 +23,63 @@ import altair as alt
 import numpy as np
 import pandas as pd
 import streamlit as st
-from sklearn.metrics import roc_curve
+from sklearn.metrics import roc_auc_score, roc_curve
 
-import core
+import engine as core
 
 warnings.filterwarnings("ignore")
-st.set_page_config(page_title="연체 예방 우선관리", page_icon="📋", layout="wide")
+ICON = "🛡️"                               # 연체를 '미리 막는다'는 뜻의 방패
+st.set_page_config(page_title="연체 예방 우선관리", page_icon=ICON, layout="wide")
 
 PASSWORD = "kmis"                         # 과제 지정 비밀번호
 HERE = os.path.dirname(os.path.abspath(__file__))
 BLUE, ORANGE, AQUA, GRAY = "#5aaae8", "#f29b6c", "#4fc4a8", "#c5cbd3"   # 하늘색 파스텔 톤. 색각 이상에도 구분되는 조합으로 점검함
 RULE = "#98a3af"   # 기준선(점선)용 회색
-PAGES = ["1. 데이터 올리기", "2. 데이터 탐색", "3. 전처리·가정 설정", "4. 모형 학습·비교",
+PAGES = ["1. 시작·데이터 올리기", "2. 데이터 탐색", "3. 전처리·변수·가정", "4. 모형 학습·비교",
          "5. cut-off·전략 비교", "6. 이번 달 관리 명단", "7. 가정·한계·출처"]
 DEFAULT_CFG = dict(sms_krw=30.0, call_krw=1500.0, loss_pct=9.0, sms_eff_pct=10.0, call_mult=2.0, false_krw=0.0,
                    cap_pct=5.0, unit_name="NT$", krw_per_unit=40.6, show="데이터 단위", krw_per_usd=1350.0)
+REC_SPLIT = dict(valid_pct=20, test_pct=20)          # 권장 분할: 학습 60 / 검증 20 / 평가 20
+CLS = ["정상 납부", "연체 발생"]                       # 그래프에서 쓰는 정답 이름
+CLS_COLOR = alt.Scale(domain=CLS, range=[BLUE, ORANGE])
 
 st.markdown("""
 <style>
-.block-container {padding-top: 3.6rem; max-width: 1250px;}
-.card {border: 1px solid #cfe5f7; border-radius: 12px; padding: 14px 16px; background: #ffffff; height: 100%;}
-.card h4 {margin: 0 0 6px 0; font-size: 1.0rem;}
-.card p {margin: 0; color: #444; font-size: 0.92rem; line-height: 1.5;}
-.big {font-size: 1.55rem; font-weight: 700; margin: 2px 0;}
-.sub {color: #666; font-size: 0.85rem;}
-.tag {display: inline-block; padding: 2px 8px; border-radius: 10px; background: #e3f2fd; color: #2a6fa8; font-size: 0.78rem; margin-right: 4px;}
-.step {color: #2a6fa8; font-weight: 700; font-size: 0.85rem; letter-spacing: 0.02em;}
+.block-container {padding-top: 3.2rem; max-width: 1250px;}
+/* 발표 자료(PPT)와 같은 모양: 흰 바탕, 연한 하늘색 카드, 번호 원, 알약 모양 꼬리표 */
+.hero {position: relative; overflow: hidden; border-radius: 18px; padding: 26px 30px 22px 30px; margin-bottom: 14px;
+       background: linear-gradient(120deg, #dff0fd 0%, #eef7fe 55%, #f7fbff 100%); border: 1px solid #cfe5f7;}
+.hero:before {content: ""; position: absolute; right: -70px; top: -90px; width: 260px; height: 260px; border-radius: 50%; background: #cfe5f7; opacity: .55;}
+.hero:after {content: ""; position: absolute; right: 150px; bottom: -60px; width: 130px; height: 130px; border-radius: 50%; background: #bfdcf5; opacity: .45;}
+.hero h1 {position: relative; margin: 0 0 6px 0; padding: 0; font-size: 2.0rem; color: #16324a;}
+.hero p {position: relative; margin: 0 0 12px 0; color: #2f4a63; font-size: 1.02rem; line-height: 1.6; max-width: 820px;}
+.pill {display: inline-block; padding: 4px 12px; border-radius: 999px; background: #5aaae8; color: #fff; font-size: 0.78rem; font-weight: 600; margin: 0 6px 4px 0;}
+.pill.soft {background: #ffffff; color: #2a6fa8; border: 1px solid #b9d9f3;}
+.hero h1, .hero p, .hero .pill {position: relative; z-index: 1;}
+.hd {display: flex; align-items: center; gap: 12px; margin: 0 0 4px 0;}
+.hd .num {display: inline-flex; align-items: center; justify-content: center; width: 38px; height: 38px; border-radius: 50%; background: #5aaae8; color: #fff; font-weight: 700; font-size: 1.05rem; flex: none;}
+.hd .ttl {font-size: 1.75rem; font-weight: 700; color: #16324a;}
+.hd .pill {margin-left: auto;}
+.card {border: 1px solid #cfe5f7; border-radius: 12px; padding: 14px 16px; background: #f6fbff; height: 100%;}
+.card h4 {margin: 0 0 6px 0; padding: 0; font-size: 1.0rem; color: #16324a;}
+.card p {margin: 0; color: #3b4a59; font-size: 0.92rem; line-height: 1.55;}
+.card .ic {display: inline-flex; align-items: center; justify-content: center; width: 34px; height: 34px; border-radius: 10px; background: #dff0fd; font-size: 1.1rem; margin-bottom: 8px;}
+.big {font-size: 1.55rem; font-weight: 700; margin: 2px 0; color: #16324a;}
+.sub {color: #5d6b79; font-size: 0.85rem;}
+.bar {border-radius: 10px; padding: 10px 16px; background: #e6f3fd; border: 1px solid #b9d9f3; color: #16324a; font-weight: 600; text-align: center; margin: 8px 0 12px 0;}
+.flow {display: flex; flex-wrap: wrap; gap: 8px; margin: 6px 0 4px 0;}
+.flow .st {flex: 1 1 130px; border: 1px solid #cfe5f7; border-radius: 12px; padding: 10px 12px; background: #fff;}
+.flow .st.on {background: #e6f3fd; border-color: #5aaae8;}
+.flow .st b {display: block; color: #16324a; font-size: 0.92rem;}
+.flow .st span {color: #5d6b79; font-size: 0.8rem;}
+.kw {display: inline-block; padding: 3px 10px; border-radius: 999px; background: #eef7fe; border: 1px solid #cfe5f7; color: #2a6fa8; font-size: 0.82rem; margin: 0 6px 6px 0;}
+/* 탭을 알약 모양으로 */
+div[role="tablist"] {gap: 6px; border-bottom: none !important; flex-wrap: wrap;}
+[data-testid="stTab"] {border-radius: 999px !important; padding: 5px 16px !important; background: #eef6fd !important; border: 1px solid #cfe5f7 !important; height: auto !important;}
+[data-testid="stTab"] p {color: #2a6fa8 !important; font-weight: 600; font-size: 0.9rem;}
+[data-testid="stTab"][aria-selected="true"] {background: #5aaae8 !important; border-color: #5aaae8 !important;}
+[data-testid="stTab"][aria-selected="true"] p {color: #fff !important;}
+[data-testid="stTab"] .react-aria-SelectionIndicator {display: none !important;}
 </style>
 """, unsafe_allow_html=True)
 
@@ -67,11 +100,42 @@ VAR_HELP = {
     "PAY_RATIO6": "6개월 상환액 합 ÷ 6개월 청구액 합. 장기 상환 능력.",
     "NOPAY_N": "청구가 있었는데 한 푼도 내지 않은 달 수.",
     "INACTIVE": "6개월간 청구액과 상환액이 모두 0이면 1.",
-    "SEX": "1 = 남, 2 = 여. 차별 우려와 낮은 관련성으로 모형에서 제외했습니다.",
-    "EDUCATION": "1 = 대학원, 2 = 대학, 3 = 고교, 4 = 기타. 감사원이 학력별 신용평가를 부적절하다고 지적한 바 있어 제외했습니다.",
-    "MARRIAGE": "1 = 기혼, 2 = 미혼, 3 = 기타. 차별 우려와 낮은 관련성으로 제외했습니다.",
-    "AGE": "나이. 연체와 관련성이 거의 없고 차별 우려가 있어 제외했습니다.",
-            }
+    "SEX": "1 = 남, 2 = 여. 차별 우려와 낮은 관련성으로 추천에서 제외했습니다.",
+    "EDUCATION": "1 = 대학원, 2 = 대학, 3 = 고교, 4 = 기타. 감사원이 학력별 신용평가를 부적절하다고 지적한 바 있어 추천에서 제외했습니다.",
+    "MARRIAGE": "1 = 기혼, 2 = 미혼, 3 = 기타. 차별 우려와 낮은 관련성으로 추천에서 제외했습니다.",
+    "AGE": "나이. 연체와 관련성이 거의 없고 차별 우려가 있어 추천에서 제외했습니다.",
+}
+# 3단계 변수 선정 탭의 근거 (분석 검증 노트북 4-7의 판단을 옮김)
+REC_WHY = {
+    "LIMIT_BAL": "데이터에 없는 소득·신용도를 대신함",
+    "PAY_0": "최근일수록 연체와 관련이 큼",
+    "PAY_2": "6개 달이 서로 겹쳐 최근 2개 달만 낱개로 넣음",
+    "MAX_DELAY": "지금은 정상이어도 과거에 연체한 고객을 잡음. 2~5개월 전 이력을 한 숫자로 요약",
+    "RECENT_WORSE": "수준이 아니라 나빠지는 방향을 봄",
+    "BILL_AMT1": "연체 시 손실을 돈으로 계산하는 기준 금액",
+    "UTIL": "신용평가사가 부채 수준을 볼 때 쓰는 대표 지표",
+    "OVER_LIMIT_N": "유동성 압박의 직접 신호",
+    "BILL_TREND": "빚이 불어나는 속도. 과거 청구액 5개를 대신함",
+    "PAY_AMT1": "실제로 낸 금액",
+    "PAY_RATIO": "청구된 만큼 갚고 있는지",
+    "PAY_RATIO6": "장기 상환 능력. 과거 상환액 5개를 대신함",
+    "NOPAY_N": "청구가 있었는데 돈이 안 들어온 달 수",
+    "INACTIVE": "이용이 없는 고객의 연체율이 오히려 높음",
+}
+
+
+def exc_why(c: str) -> str:
+    if c in ("SEX", "MARRIAGE"):
+        return "연체와 관련이 작고 차별 소지가 있음(금융위원회 금융분야 AI 가이드라인의 공정성 원칙)"
+    if c == "EDUCATION":
+        return "감사원이 학력별 신용평가를 부적절하다고 지적함(2012). 국내 적용 시 쓰기 어려움"
+    if c == "AGE":
+        return "연체와 관련이 거의 없고 차별 소지가 있음"
+    if c in core.PAY:
+        return "최근 달과 정보가 겹침. 최장 연체 개월과 악화폭에 요약해 넣음"
+    if c in core.BILL:
+        return "최근 청구액과 거의 같은 정보. 청구액 증가폭에 요약해 넣음"
+    return "6개월 누적 상환 비율과 무상환 달 수에 요약해 넣음"
 
 
 # ══════════════════════════════════════════════════════════════
@@ -80,10 +144,11 @@ VAR_HELP = {
 def login() -> bool:
     if st.session_state.get("auth"):
         return True
-    _, mid, _ = st.columns([1, 1.3, 1])
+    _, mid, _ = st.columns([1, 1.5, 1])
     with mid:
-        st.markdown("## 📋 연체 예방 우선관리")
-        st.write("대출을 내준 뒤, 이번 달 누구에게 먼저 연락할지 정해 주는 사후관리 도구입니다.")
+        st.markdown(f"""<div class='hero'><h1>{ICON} 연체 예방 우선관리</h1>
+<p>대출을 내준 <b>뒤</b>, 이번 달 누구에게 먼저 연락해야 연체를 막을 수 있는지 정해 주는 사후관리 도구입니다.</p>
+<span class='pill'>연체 전에 먼저 연락</span><span class='pill soft'>돈 기준 우선순위</span><span class='pill soft'>고객별 사유</span></div>""", unsafe_allow_html=True)
         with st.form("login"):
             pw = st.text_input("접속 비밀번호", type="password")
             ok = st.form_submit_button("들어가기", type="primary", width="stretch")
@@ -105,6 +170,9 @@ if not login():
 if "cfg" not in st.session_state:
     st.session_state["cfg"] = dict(DEFAULT_CFG)
 cfg = st.session_state["cfg"]
+if "setup" not in st.session_state:               # 사용자가 바꿀 수 있는 분석 설정: 분할 비율, 모형에 넣는 변수
+    st.session_state["setup"] = dict(**REC_SPLIT, features=list(core.FEATURES))
+setup = st.session_state["setup"]
 
 
 def esc(s: str) -> str:
@@ -151,10 +219,16 @@ def card(col, title: str, value: str, sub: str = ""):
                  f"<div class='sub'>{sub}</div></div>", unsafe_allow_html=True)
 
 
-def header(step: str, title: str, desc: str):
-    st.markdown(f"<div class='step'>{step}</div>", unsafe_allow_html=True)
-    st.markdown(f"## {title}")
+def header(step: str, title: str, desc: str, tag: str = ""):
+    """화면 제목: 번호 원 + 제목 + 오른쪽 꼬리표 (발표 자료와 같은 모양)"""
+    num = "".join(ch for ch in step if ch.isdigit()) or "·"
+    pill = f"<span class='pill'>{tag}</span>" if tag else ""
+    st.markdown(f"<div class='hd'><span class='num'>{num}</span><span class='ttl'>{title}</span>{pill}</div>", unsafe_allow_html=True)
     st.write(desc)
+
+
+def keywords(words: list[str]):
+    st.markdown("".join(f"<span class='kw'>{w}</span>" for w in words), unsafe_allow_html=True)
 
 
 @st.cache_data(show_spinner=False, max_entries=6)
@@ -164,14 +238,20 @@ def read_bytes(data: bytes, name: str) -> pd.DataFrame:
     return core.load_table(buf)
 
 
-@st.cache_resource(show_spinner=False, max_entries=3)
-def prep_cached(data: bytes, name: str, target: str) -> dict:
-    return core.prepare(read_bytes(data, name), target)
+@st.cache_resource(show_spinner=False, max_entries=4)
+def prep_cached(data: bytes, name: str, target: str, valid_pct: int = 20, test_pct: int = 20, features: tuple = tuple(core.FEATURES)) -> dict:
+    return core.prepare(read_bytes(data, name), target, list(features), test_pct / 100, valid_pct / 100)
 
 
 @st.cache_resource(show_spinner=False, max_entries=3)
-def train_cached(data: bytes, name: str, target: str) -> dict:
-    return core.train_all(None, target, prep=prep_cached(data, name, target))
+def train_cached(data: bytes, name: str, target: str, valid_pct: int, test_pct: int, features: tuple) -> dict:
+    return core.train_all(None, target, prep=prep_cached(data, name, target, valid_pct, test_pct, features))
+
+
+@st.cache_resource(show_spinner=False, max_entries=24)
+def custom_cached(data: bytes, name: str, target: str, valid_pct: int, test_pct: int, features: tuple, key: str, params: tuple) -> dict:
+    """4단계 '직접 조정' 탭: 사용자가 고른 설정으로 모형 하나를 학습(같은 설정은 다시 학습하지 않음)"""
+    return core.fit_custom(prep_cached(data, name, target, valid_pct, test_pct, features), key, dict(params))
 
 
 def sample_bytes(fname: str) -> bytes:
@@ -179,25 +259,30 @@ def sample_bytes(fname: str) -> bytes:
         return f.read()
 
 
+def setup_args() -> tuple:
+    return int(setup["valid_pct"]), int(setup["test_pct"]), tuple(setup["features"])
+
+
 def data_key() -> str | None:
+    """데이터·정답 열·분할 비율·변수 중 하나라도 바뀌면 달라지는 값 → 달라지면 다시 학습해야 함"""
     d = st.session_state.get("train_bytes")
     if d is None or not st.session_state.get("target"):
         return None
-    return hashlib.md5(d).hexdigest() + "|" + st.session_state["target"]
+    return hashlib.md5(d).hexdigest() + "|" + st.session_state["target"] + "|" + str(setup_args())
 
 
 def need_data() -> bool:
     if data_key() is None:
-        st.warning("먼저 **1. 데이터 올리기**에서 고객 데이터를 올리거나 예시 데이터를 선택해 주세요.")
+        st.warning(f"먼저 **{PAGES[0]}**에서 고객 데이터를 올리거나 예시 데이터를 선택해 주세요.")
         return False
     return True
 
 
 def get_prep() -> dict | None:
     try:
-        return prep_cached(st.session_state["train_bytes"], st.session_state["train_name"], st.session_state["target"])
+        return prep_cached(st.session_state["train_bytes"], st.session_state["train_name"], st.session_state["target"], *setup_args())
     except Exception as e:                       # 데이터가 조건에 맞지 않을 때
-        st.error(f"이 데이터로는 분석할 수 없습니다. {e}")
+        st.error(f"이 데이터와 설정으로는 분석할 수 없습니다. {e}")
         return None
 
 
@@ -206,20 +291,22 @@ def get_model() -> dict | None:
     if not need_data():
         return None
     if st.session_state.get("trained_key") != data_key():
-        st.info("아직 이 데이터로 모형을 학습하지 않았습니다. 학습에는 보통 10~40초가 걸립니다.")
+        st.info("아직 이 데이터와 설정으로 모형을 학습하지 않았습니다. 학습에는 보통 10~40초가 걸립니다. "
+                "데이터, 분할 비율, 변수를 바꾸면 다시 학습해야 합니다.")
         if st.button("모형 학습 시작", type="primary"):
             st.session_state["trained_key"] = data_key()
             st.rerun()
         return None
     with st.spinner("세 모형을 여러 설정으로 학습하고 검증용 데이터로 비교하는 중입니다..."):
         try:
-            return train_cached(st.session_state["train_bytes"], st.session_state["train_name"], st.session_state["target"])
+            return train_cached(st.session_state["train_bytes"], st.session_state["train_name"], st.session_state["target"], *setup_args())
         except Exception as e:
             st.session_state["trained_key"] = None
             st.error(f"학습할 수 없습니다. {e}")
             return None
 
 
+# ── 그래프 도구 ────────────────────────────────────────────────
 def rate_chart(t: pd.DataFrame, base: float, x_title: str, height: int = 330):
     """구간별 연체율 막대 + 전체 평균 점선"""
     d = t.assign(연체율_pct=t["연체율"] * 100, 표시=t["연체율"].map(lambda v: f"{v:.2%}"))
@@ -234,11 +321,109 @@ def rate_chart(t: pd.DataFrame, base: float, x_title: str, height: int = 330):
     return (bars + text + rule + lab).properties(height=height)
 
 
+def num_fmt(x: pd.Series) -> str:
+    return ",.2f" if float(x.abs().max()) < 100 else ",.0f"
+
+
+def hist_chart(x: pd.Series, cls: pd.Series | None, title: str, bins: int, trim: bool, height: int = 340):
+    """히스토그램. 구간은 직접 계산해 넘긴다(고객 전체를 쓰되 브라우저로 보내는 자료는 구간 수만큼만)."""
+    x = x.astype(float)
+    lo, hi = (x.quantile(0.01), x.quantile(0.99)) if trim else (x.min(), x.max())
+    if hi <= lo:
+        lo, hi = x.min(), x.max() + 1
+    edges = np.linspace(lo, hi, bins + 1)
+    rows = []
+    groups = [("전체", x)] if cls is None else [(c, x[(cls == c).to_numpy()]) for c in CLS]
+    for name, v in groups:
+        cnt, _ = np.histogram(v[(v >= lo) & (v <= hi)], edges)
+        rows.append(pd.DataFrame({"x0": edges[:-1], "x1": edges[1:], "고객 수": cnt, "구분": name}))
+    d = pd.concat(rows)
+    f = num_fmt(x)
+    enc = dict(x=alt.X("x0:Q", bin="binned", title=title), x2="x1:Q", y=alt.Y("고객 수:Q", title="고객 수(명)", stack=True),
+               tooltip=[alt.Tooltip("x0:Q", format=f, title="구간 시작"), alt.Tooltip("x1:Q", format=f, title="구간 끝"), "구분:N", alt.Tooltip("고객 수:Q", format=",")])
+    color = alt.value(BLUE) if cls is None else alt.Color("구분:N", scale=CLS_COLOR, legend=alt.Legend(orient="top", title=None))
+    return alt.Chart(d).mark_bar().encode(**enc, color=color).properties(height=height)
+
+
+def box_chart(groups: dict, title: str, height: int = 300):
+    """상자 그림. 사분위와 경계는 직접 계산하고, 경계 밖의 점은 집단별로 최대 150개만 그린다."""
+    stats, pts = [], []
+    for name, v in groups.items():
+        v = v.dropna().astype(float)
+        if len(v) == 0:
+            continue
+        o = core.iqr_outliers(v)
+        inside = v[(v >= o["아래 경계"]) & (v <= o["위 경계"])]
+        stats.append({"집단": name, "q1": o["1사분위"], "q2": o["중앙값"], "q3": o["3사분위"], "lo": float(inside.min()), "hi": float(inside.max()),
+                      "경계 밖": o["경계 밖 고객 수"]})
+        out = v[(v < o["아래 경계"]) | (v > o["위 경계"])]
+        if len(out):
+            pts.append(pd.DataFrame({"집단": name, "값": out.sample(min(150, len(out)), random_state=42).to_numpy()}))
+    s = pd.DataFrame(stats)
+    f = num_fmt(pd.concat(list(groups.values())).astype(float))
+    order = list(groups.keys())
+    y = alt.Y("집단:N", title=None, sort=order)
+    tip = [alt.Tooltip("집단:N"), alt.Tooltip("q1:Q", format=f, title="1사분위"), alt.Tooltip("q2:Q", format=f, title="중앙값"),
+           alt.Tooltip("q3:Q", format=f, title="3사분위"), alt.Tooltip("경계 밖:Q", format=",", title="경계 밖 고객 수")]
+    whisk = alt.Chart(s).mark_rule(color="#6b7785").encode(y=y, x=alt.X("lo:Q", title=title), x2="hi:Q")
+    box = alt.Chart(s).mark_bar(size=38, color=BLUE, opacity=0.75).encode(y=y, x="q1:Q", x2="q3:Q", tooltip=tip)
+    med = alt.Chart(s).mark_tick(color="#16324a", thickness=3, size=38).encode(y=y, x="q2:Q")
+    layers = whisk + box + med
+    if pts:
+        layers = alt.Chart(pd.concat(pts)).mark_circle(size=18, color=ORANGE, opacity=0.45).encode(
+            y=y, x="값:Q", tooltip=[alt.Tooltip("값:Q", format=f)]) + layers
+    return layers.properties(height=max(height, 90 * len(s)))
+
+
+def roc_chart(curves: dict, point: tuple | None = None, height: int = 340, short: bool = False):
+    """ROC 곡선. curves = {이름: (정답, 확률)}, point = (1−특이도, 민감도)로 현재 cut-off 위치 표시"""
+    rows = []
+    for name, (yy, pp) in curves.items():
+        fpr, tpr, _ = roc_curve(yy, pp)
+        idx = np.unique(np.linspace(0, len(fpr) - 1, 200).astype(int))
+        rows.append(pd.DataFrame({"fpr": fpr[idx], "tpr": tpr[idx], "모형": name}))
+    names = list(curves.keys())
+    line = alt.Chart(pd.concat(rows)).mark_line(strokeWidth=2).encode(
+        x=alt.X("fpr:Q", title="1 − 특이도" if short else "1 − 특이도 (정상 고객을 연체로 잘못 본 비율)"), y=alt.Y("tpr:Q", title="민감도" if short else "민감도 (연체 고객을 찾아낸 비율)"),
+        color=alt.Color("모형:N", scale=alt.Scale(domain=names, range=[BLUE, ORANGE, AQUA, GRAY][:len(names)]), legend=alt.Legend(orient="bottom", title=None)),
+        tooltip=["모형:N", alt.Tooltip("fpr:Q", format=".2f", title="1 − 특이도"), alt.Tooltip("tpr:Q", format=".2f", title="민감도")])
+    ch = alt.Chart(pd.DataFrame({"x": [0, 1], "y": [0, 1]})).mark_line(strokeDash=[5, 4], color=RULE).encode(x="x:Q", y="y:Q") + line
+    if point is not None:
+        ch = ch + alt.Chart(pd.DataFrame({"x": [point[0]], "y": [point[1]], "t": ["지금 cut-off"]})).mark_point(
+            size=160, filled=True, color="#16324a").encode(x="x:Q", y="y:Q", tooltip=["t:N", alt.Tooltip("x:Q", format=".2f", title="1 − 특이도"), alt.Tooltip("y:Q", format=".2f", title="민감도")])
+    return ch.properties(height=height)
+
+
+def cm_chart(m: dict, n: int, height: int = 230, compact: bool = False):
+    """혼동행렬(색이 진할수록 고객이 많음). compact=True면 좁은 칸에 맞게 두 줄로 적는다."""
+    ya, yb = ("실제 정상", "실제 연체") if compact else ("실제: 정상 납부", "실제: 연체 발생")
+    cm = pd.DataFrame([
+        {"실제": ya, "예측": "예측: 정상", "칸": "TN", "n": m["TN"]}, {"실제": ya, "예측": "예측: 연체", "칸": "FP", "n": m["FP"]},
+        {"실제": yb, "예측": "예측: 정상", "칸": "FN", "n": m["FN"]}, {"실제": yb, "예측": "예측: 연체", "칸": "TP", "n": m["TP"]}])
+    cm["글"] = cm.apply(lambda r: f"{r['칸']}  {r['n']:,}명 ({r['n'] / n:.2%})", axis=1)
+    cm["글1"] = cm.apply(lambda r: f"{r['칸']}  {r['n']:,}명", axis=1)
+    cm["글2"] = cm["n"].map(lambda v: f"({v / n:.2%})")
+    basech = alt.Chart(cm).encode(x=alt.X("예측:N", title=None, sort=["예측: 정상", "예측: 연체"], axis=alt.Axis(labelAngle=0, orient="top")), y=alt.Y("실제:N", title=None, sort=[ya, yb]))
+    heat = basech.mark_rect(stroke="white", strokeWidth=2).encode(color=alt.Color("n:Q", scale=alt.Scale(range=["#eef7fe", "#8cc6f2"]), legend=None), tooltip=["칸:N", alt.Tooltip("n:Q", format=",", title="고객 수")])
+    if compact:
+        txt = (basech.mark_text(fontSize=13, dy=-9, fontWeight="bold").encode(text="글1:N", color=alt.value("#16324a"))
+               + basech.mark_text(fontSize=12, dy=9).encode(text="글2:N", color=alt.value("#16324a")))
+    else:
+        txt = basech.mark_text(fontSize=14).encode(text="글:N", color=alt.value("#16324a"))
+    return (heat + txt).properties(height=height)
+
+
+def metric_row(m: dict):
+    mm = st.columns(5)
+    for col, name in zip(mm, ["민감도(재현율)", "특이도", "정확도", "정밀도", "F1"]):
+        col.markdown(f"<div class='sub'>{name.replace('(재현율)', '')}</div><div class='big'>{m[name]:.2f}</div>", unsafe_allow_html=True)
+
+
 # ══════════════════════════════════════════════════════════════
 # 사이드바: 단계 이동, 금액 단위
 # ══════════════════════════════════════════════════════════════
 with st.sidebar:
-    st.markdown("### 📋 연체 예방 우선관리")
+    st.markdown(f"### {ICON} 연체 예방 우선관리")
     st.caption("대출 후 사후관리 담당자용")
     page = st.radio("단계", PAGES, key="page", label_visibility="collapsed")
     st.divider()
@@ -254,6 +439,7 @@ with st.sidebar:
     st.divider()
     if data_key():
         st.caption(f"현재 데이터: {st.session_state['train_name']}")
+        st.caption(f"분할: 학습 {100 - setup['valid_pct'] - setup['test_pct']} / 검증 {setup['valid_pct']} / 평가 {setup['test_pct']} · 변수 {len(setup['features'])}개")
         st.caption("모형 학습: " + ("완료" if st.session_state.get("trained_key") == data_key() else "아직 안 함"))
     if st.button("로그아웃"):
         st.session_state.clear()
@@ -263,14 +449,24 @@ U = unit_label()
 
 
 # ══════════════════════════════════════════════════════════════
-# 1. 데이터 올리기
+# 1. 시작·데이터 올리기 (분할 비율도 여기서 정함: 탐색을 학습용만으로 하려면 분할이 먼저여야 함)
 # ══════════════════════════════════════════════════════════════
 if page == PAGES[0]:
-    header("1단계", "연체 예방 우선관리", "대출을 내준 **뒤**, 이번 달 누구에게 먼저 연락해야 연체를 막을 수 있는지 돈 기준으로 정해 드립니다.")
+    st.markdown(f"""<div class='hero'><h1>{ICON} 연체 예방 우선관리</h1>
+<p>대출을 내준 <b>뒤</b>, 이번 달 누구에게 먼저 연락해야 연체를 막을 수 있는지 <b>돈 기준</b>으로 정해 드립니다.
+고객 파일을 올리면 탐색, 전처리, 모형 비교, 전략 비교, 관리 명단까지 한 흐름으로 진행됩니다.</p>
+<span class='pill'>대출 후 사후관리</span><span class='pill soft'>데이터 탐색</span><span class='pill soft'>전처리·변수 선정</span>
+<span class='pill soft'>로지스틱 회귀 · 의사결정나무 · 신경망</span><span class='pill soft'>cut-off와 비용</span><span class='pill soft'>관리 명단과 사유</span></div>""", unsafe_allow_html=True)
     c1, c2, c3 = st.columns(3)
-    c1.markdown("<div class='card'><h4>누가 쓰나요</h4><p>공동 신용평가모형으로 대출 심사를 하는 중소형 저축은행의 <b>여신 사후관리 담당자</b>. 통계 전문 인력이 없어도 파일만 올리면 됩니다.</p></div>", unsafe_allow_html=True)
-    c2.markdown("<div class='card'><h4>무엇이 다른가요</h4><p>대출을 내줄지 정하는 <b>승인 심사</b>가 아니라, 이미 빌려준 고객 중 <b>누구부터 챙길지</b>를 정합니다. 이미 연체된 고객만 보는 방식이 놓치는 고객을 찾습니다.</p></div>", unsafe_allow_html=True)
-    c3.markdown("<div class='card'><h4>무엇을 받나요</h4><p>문자 대상과 담당자 개별 안내 대상 <b>명단</b>, 고객별 <b>사유</b>, 현재 방식과 비교한 <b>예상 절감액</b>.</p></div>", unsafe_allow_html=True)
+    c1.markdown("<div class='card'><div class='ic'>👤</div><h4>누가 쓰나요</h4><p>공동 신용평가모형으로 대출 심사를 하는 중소형 저축은행의 <b>여신 사후관리 담당자</b>. 통계 전문 인력이 없어도 파일만 올리면 됩니다.</p></div>", unsafe_allow_html=True)
+    c2.markdown("<div class='card'><div class='ic'>🔍</div><h4>무엇이 다른가요</h4><p>대출을 내줄지 정하는 <b>승인 심사</b>가 아니라, 이미 빌려준 고객 중 <b>누구부터 챙길지</b>를 정합니다. 이미 연체된 고객만 보는 방식이 놓치는 고객을 찾습니다.</p></div>", unsafe_allow_html=True)
+    c3.markdown("<div class='card'><div class='ic'>📋</div><h4>무엇을 받나요</h4><p>문자 대상과 담당자 개별 안내 대상 <b>명단</b>, 고객별 <b>사유</b>, 현재 방식과 비교한 <b>예상 절감액</b>.</p></div>", unsafe_allow_html=True)
+    st.write("")
+    has_data, trained = data_key() is not None, data_key() is not None and st.session_state.get("trained_key") == data_key()
+    steps = [("1 데이터 올리기", "파일 점검, 분할 비율", has_data), ("2 탐색", "분포, 연체율, 관계", has_data), ("3 전처리·변수", "결측·이상치·인코딩", has_data),
+             ("4 모형 비교", "세 모형 학습과 선택", trained), ("5 전략 비교", "cut-off, 예상 절감액", trained), ("6 관리 명단", "문자·개별 안내 대상", trained), ("7 근거", "가정, 한계, 출처", True)]
+    st.markdown("<div class='flow'>" + "".join(f"<div class='st {'on' if on else ''}'><b>{a}</b><span>{b}</span></div>" for a, b, on in steps) + "</div>", unsafe_allow_html=True)
+    st.caption("하늘색으로 칠해진 단계는 지금 바로 볼 수 있습니다. 4~6단계는 4단계에서 모형을 학습하면 열립니다.")
     st.write("")
 
     st.markdown("#### 과거 고객 데이터 올리기")
@@ -280,10 +476,14 @@ if page == PAGES[0]:
         up = st.file_uploader("CSV 또는 엑셀 파일", type=["csv", "xlsx", "xls"])
         if up is not None and st.session_state.get("train_up_id") != up.file_id:   # 새로 올린 파일일 때만 반영
             st.session_state.update(train_bytes=up.getvalue(), train_name=up.name, target=None, trained_key=None, train_up_id=up.file_id)
+            setup["features"] = list(core.FEATURES)                                # 파일이 바뀌면 변수는 추천 14개로 되돌림
+            st.rerun()                                                             # 위쪽 단계 표시와 옆 메뉴까지 새 데이터 기준으로 다시 그림
     with b:
         st.write("파일이 없다면 예시 데이터로 시작할 수 있습니다.")
         if st.button("예시 데이터로 시작 (대만 신용카드 고객 30,000명)", width="stretch"):
             st.session_state.update(train_bytes=sample_bytes("sample_credit.csv"), train_name="예시 데이터 (30,000명)", target=None, trained_key=None)
+            setup["features"] = list(core.FEATURES)
+            st.rerun()
         with st.expander("예시 파일 내려받기"):
             st.download_button("과거 고객 데이터 30,000명", sample_bytes("sample_credit.csv"), "sample_credit.csv", "text/csv", width="stretch")
             st.download_button("과거 고객 데이터 12,000명 (다른 결과 확인용)", sample_bytes("sample_credit_12000.csv"), "sample_credit_12000.csv", "text/csv", width="stretch")
@@ -315,6 +515,7 @@ if page == PAGES[0]:
         tgt = st.selectbox("정답 열 (1 = 다음 달 연체 발생, 0 = 정상 납부)", cand, index=cand.index(guess) if guess in cand else 0)
         if st.session_state.get("target") != tgt:
             st.session_state.update(target=tgt, trained_key=None)
+            st.rerun()
         clean, lack, log = core.clean_rows(raw, tgt)
         n_blank = int(raw[core.RAW_NEED].apply(pd.to_numeric, errors="coerce").isna().sum().sum())
         k = st.columns(5)
@@ -339,9 +540,45 @@ if page == PAGES[0]:
                 ("PAY_AMT1~6", "월별 상환액", "1 = 가장 최근 달에 낸 금액 … 6 = 5개월 전"),
                 (tgt, "정답", "1 = 다음 달 연체 발생, 0 = 정상 납부"),
             ], columns=["열", "의미", "값 설명"]))
+
+        # ── 데이터 분할 비율: 권장값을 알려 주되 직접 바꿀 수 있음 ──
+        st.divider()
+        st.markdown("#### 데이터 분할 비율")
+        st.write("탐색과 전처리 값 계산은 **학습용**에서만, 모형과 cut-off 선택은 **검증용**에서만 하고, **평가용**은 마지막에 한 번만 엽니다. "
+                 "그래서 탐색을 시작하기 전에 먼저 나눕니다.")
+
+        def _reset_split():
+            st.session_state.update(sl_valid=REC_SPLIT["valid_pct"], sl_test=REC_SPLIT["test_pct"])
+
+        s1, s2, s3 = st.columns([1, 1, 1.25])
+        st.session_state.setdefault("sl_valid", int(setup["valid_pct"]))
+        st.session_state.setdefault("sl_test", int(setup["test_pct"]))
+        v_pct = s1.slider("검증용 비율(%)", 10, 30, step=5, key="sl_valid", help="모형, 설정, cut-off를 고르는 데 쓰는 데이터")
+        t_pct = s2.slider("평가용 비율(%)", 10, 30, step=5, key="sl_test", help="모든 선택이 끝난 뒤 한 번만 여는 데이터")
+        if (v_pct, t_pct) != (setup["valid_pct"], setup["test_pct"]):
+            setup.update(valid_pct=v_pct, test_pct=t_pct)
+            st.session_state["trained_key"] = None
+            st.rerun()                                # 옆 메뉴의 분할 표시까지 새 비율로 다시 그림
+        with s3:
+            is_rec = (v_pct, t_pct) == (REC_SPLIT["valid_pct"], REC_SPLIT["test_pct"])
+            st.markdown(f"<div class='card'><div class='sub'>지금 비율 (학습 : 검증 : 평가)</div><div class='big'>{100 - v_pct - t_pct} : {v_pct} : {t_pct}</div>"
+                        f"<div class='sub'>{'권장 비율입니다' if is_rec else '권장 비율(60 : 20 : 20)과 다릅니다'}</div></div>", unsafe_allow_html=True)
+            st.button("권장 비율(60 : 20 : 20)로 되돌리기", on_click=_reset_split, disabled=is_rec, width="stretch")
+        st.caption("**권장 60 : 20 : 20의 이유** · 학습용이 절반을 넘어야 모형이 안정되고, 검증용과 평가용이 각각 20%는 되어야 연체 고객 수가 충분해 지표가 흔들리지 않습니다. "
+                   "분석 검증 노트북도 이 비율로 진행했으므로, 권장 비율과 추천 변수 14개를 그대로 두면 보고서와 같은 숫자가 나옵니다. "
+                   "세 세트의 연체율이 같게 유지되도록 층화 추출로 나눕니다.")
         try:      # 분할과 전처리를 미리 실행해 학습할 수 있는 데이터인지 확인(결과는 저장되어 다음 단계에서 다시 씀)
-            prep_cached(st.session_state["train_bytes"], st.session_state["train_name"], tgt)
-            st.success("데이터 준비가 끝났습니다. 왼쪽에서 **2. 데이터 탐색**으로 이동해 주세요.")
+            P = prep_cached(st.session_state["train_bytes"], st.session_state["train_name"], tgt, *setup_args())
+            sp = pd.DataFrame({"세트": ["학습용(Train)", "검증용(Valid)", "평가용(Test)"], "고객 수": [len(P["y_tr"]), len(P["y_va"]), len(P["y_te"])],
+                               "연체 고객": [int(P["y_tr"].sum()), int(P["y_va"].sum()), int(P["y_te"].sum())],
+                               "연체율": [P["y_tr"].mean(), P["y_va"].mean(), P["y_te"].mean()]})
+            bar = alt.Chart(sp).mark_bar(cornerRadius=4, height=26).encode(
+                x=alt.X("고객 수:Q", stack="zero", title="고객 수(명)"), order=alt.Order("순서:Q"),
+                color=alt.Color("세트:N", scale=alt.Scale(domain=list(sp["세트"]), range=[BLUE, AQUA, ORANGE]), legend=alt.Legend(orient="top", title=None)),
+                tooltip=["세트:N", alt.Tooltip("고객 수:Q", format=","), alt.Tooltip("연체 고객:Q", format=","), alt.Tooltip("연체율:Q", format=".2%")])
+            st.altair_chart(bar.transform_calculate(순서="indexof(['학습용(Train)', '검증용(Valid)', '평가용(Test)'], datum.세트)").properties(height=90), width="stretch")
+            table(sp, {"고객 수": "{:,}", "연체 고객": "{:,}", "연체율": "{:.2%}"})
+            st.success(f"데이터 준비가 끝났습니다. 왼쪽에서 **{PAGES[1]}**으로 이동해 주세요.")
         except Exception as e:
             st.error(f"이 파일로는 학습할 수 없습니다. {e} "
                      f"지금은 고객 {len(clean):,}명(연체 {int(clean[tgt].sum()):,}명, 정상 {int((clean[tgt] == 0).sum()):,}명)입니다.")
@@ -351,245 +588,563 @@ if page == PAGES[0]:
 # 2. 데이터 탐색 (학습용만)
 # ══════════════════════════════════════════════════════════════
 elif page == PAGES[1]:
-    header("2단계", "데이터 탐색", "어떤 고객이 다음 달에 연체하는지 변수별로 살펴봅니다. **학습용 데이터(60%)만** 사용합니다. 검증용과 평가용을 미리 보면 성과가 실제보다 좋게 나오기 때문입니다.")
+    header("2단계", "데이터 탐색", "어떤 고객이 다음 달에 연체하는지 살펴봅니다. 검증용과 평가용을 미리 보면 성과가 실제보다 좋게 나오므로 **학습용 데이터만** 사용합니다.", "학습용 데이터만 사용")
     if need_data() and (P := get_prep()):
         F, y = P["F_tr"], P["y_tr"]
         base = float(y.mean())
+        cls = pd.Series(np.where(y.to_numpy() == 1, CLS[1], CLS[0]), index=F.index)
+        cands = [c for c in core.CANDIDATES if c in F.columns]
+        in_model = set(setup["features"])
+        label = lambda c: core.kor(c) + ("" if c in in_model else " (모형에 넣지 않은 변수)")
         k = st.columns(4)
-        card(k[0], "학습용 고객", f"{len(F):,}명", "전체의 60%")
-        card(k[1], "학습용 평균 연체율", f"{base:.2%}", "아래 그래프의 점선")
+        card(k[0], "학습용 고객", f"{len(F):,}명", f"전체의 {100 - setup['valid_pct'] - setup['test_pct']}%")
+        card(k[1], "학습용 평균 연체율", f"{base:.2%}", "그래프의 점선")
         now_ok = (F["PAY_0"] == 0)
         card(k[2], "지금 연체가 아닌 고객", f"{int(now_ok.sum()):,}명", f"그중 {y[now_ok.values].mean():.2%}가 다음 달 연체")
         card(k[3], "지금 연체 중인 고객", f"{int((~now_ok).sum()):,}명", f"그중 {y[(~now_ok).values].mean():.2%}가 다음 달 연체")
         st.write("")
+        t_rate, t_draw, t_list, t_seg, t_corr = st.tabs(["연체율로 보기", "그래프 직접 그리기", "변수 목록·자료형", "주목할 고객군", "관련성 한눈에"])
 
-        st.markdown("#### 변수별로 보기")
-        extra = [c for c in ["SEX", "EDUCATION", "MARRIAGE", "AGE"] if c in F.columns]
-        options = core.FEATURES + extra
-        label = lambda c: core.kor(c) + (" (모형에서 제외한 변수)" if c in extra else "")
-        left, right = st.columns([1, 2.4])
-        with left:
-            var = st.selectbox("변수 선택", options, format_func=label)
-            st.caption(VAR_HELP.get(var, ""))
-        t = core.bin_rates(F[var], y)
-        with right:
-            st.altair_chart(rate_chart(t, base, core.kor(var)), width="stretch")
-        st.info("**자동 해석** · " + core.describe_rates(t, base, core.kor(var)))
-        with st.expander("구간별 숫자 보기"):
-            table(t.assign(**{"평균 대비": t["연체율"] / base}), {"고객 수": "{:,}", "연체율": "{:.2%}", "평균 대비": "{:,.2f}배"})
+        # ── 변수별 연체율 ──
+        with t_rate:
+            st.markdown("#### 변수 값에 따라 다음 달 연체율이 어떻게 달라지나요")
+            left, right = st.columns([1, 2.4])
+            with left:
+                var = st.selectbox("변수 선택", cands, format_func=label, key="rate_var")
+                st.caption(VAR_HELP.get(var, core.kor(var)))
+            t = core.bin_rates(F[var], y)
+            with right:
+                st.altair_chart(rate_chart(t, base, core.kor(var)), width="stretch")
+            st.info("**자동 해석** · " + core.describe_rates(t, base, core.kor(var)))
+            with st.expander("구간별 숫자 보기"):
+                table(t.assign(**{"평균 대비": t["연체율"] / base}), {"고객 수": "{:,}", "연체율": "{:.2%}", "평균 대비": "{:,.2f}배"})
 
-        st.divider()
-        st.markdown("#### 주목할 고객군")
-        seg = core.watch_segments(F, y)
-        st.write(f"**지금은 연체가 아니라서 기존 방식(연체 중인 고객만 연락)에서는 빠지는데**, 다음 달 연체율이 높은 집단입니다. "
-                 f"비교 기준은 지금 연체가 아닌 고객의 평균 연체율 {seg.attrs['ok_rate']:.2%}입니다.")
-        if len(seg):
-            cols = st.columns(len(seg))
-            for c, (_, r) in zip(cols, seg.iterrows()):
-                c.markdown(f"<div class='card'><div class='sub'>{r['고객군']}</div><div class='big'>{r['연체율']:.2%}</div>"
-                           f"<div class='sub'>{int(r['고객 수']):,}명 · 정상 고객 평균의 {r['지금 정상인 고객 평균 대비']:,.2f}배</div></div>", unsafe_allow_html=True)
-        else:
-            st.write("이 데이터에서는 뚜렷한 고객군이 보이지 않습니다.")
+        # ── 그래프 직접 그리기: 5가지 그래프 ──
+        with t_draw:
+            st.markdown("#### 그래프 종류와 변수를 골라 직접 살펴보기")
+            KINDS = ["히스토그램", "상자 그림", "산점도", "막대 그래프", "선 그래프"]
+            LINES = ["월별 연체 중인 고객 비율", "월별 평균 청구액", "월별 평균 상환액"]
+            EXAMPLES = [("한도 사용률 분포", dict(g_kind="히스토그램", g_x="UTIL")),
+                        ("청구액 이상치", dict(g_kind="상자 그림", g_x="BILL_AMT1")),
+                        ("미사용과 연체 관계", dict(g_kind="막대 그래프", g_x="INACTIVE", g_bar="다음 달 연체율")),
+                        ("한도와 청구액 패턴", dict(g_kind="산점도", g_x="LIMIT_BAL", g_y="BILL_AMT1")),
+                        ("월별 연체 흐름", dict(g_kind="선 그래프", g_line=LINES[0]))]
+            st.session_state.setdefault("g_kind", KINDS[0])
+            st.session_state.setdefault("g_x", "UTIL")
+            st.session_state.setdefault("g_y", "BILL_AMT1")
+            st.caption("이런 것을 확인해 보세요. 누르면 그래프가 바로 바뀝니다. 예: 한도 사용률의 분포가 어떤지, 최근 청구액에 이상치가 있는지, 6개월 미사용 여부와 연체의 관계, 신용한도와 청구액 사이의 패턴, 연체 고객이 몇 달 전부터 달라지는지")
+            ex_cols = st.columns(len(EXAMPLES))
+            for col, (txt, vals) in zip(ex_cols, EXAMPLES):
+                col.button(txt, key="ex_" + txt, on_click=lambda v=vals: st.session_state.update(v), width="stretch")
+            left, right = st.columns([1, 2.4])
+            with left:
+                kind = st.radio("그래프 종류", KINDS, key="g_kind")
+                if kind != "선 그래프":
+                    gx = st.selectbox("변수" if kind != "산점도" else "가로축 변수", cands, format_func=label, key="g_x")
+                if kind == "산점도":
+                    gy = st.selectbox("세로축 변수", cands, format_func=label, key="g_y")
+                if kind == "히스토그램":
+                    bins = st.slider("구간 수", 10, 60, 30, 5, key="g_bins")
+                    trim = st.checkbox("양 끝 1%를 빼고 가운데만 크게 보기", True, key="g_trim")
+                    split = st.checkbox("연체 여부로 나눠 색칠", True, key="g_split")
+                if kind == "막대 그래프":
+                    bar_y = st.radio("막대 높이", ["고객 수", "다음 달 연체율"], key="g_bar")
+                if kind == "선 그래프":
+                    line_what = st.radio("무엇을 볼까요", LINES, key="g_line")
+            with right:
+                if kind == "히스토그램":
+                    st.markdown("**이 그래프로 볼 수 있는 것**")
+                    keywords(["값이 몰린 구간", "한쪽으로 치우쳤는지", "꼬리가 긴지", "연체 고객이 많은 구간"])
+                    st.altair_chart(hist_chart(F[gx], cls if split else None, core.kor(gx), bins, trim), width="stretch")
+                    mean_, med_ = float(F[gx].mean()), float(F[gx].median())
+                    shape = "평균이 중앙값보다 커서 큰 값 쪽으로 꼬리가 깁니다" if mean_ > med_ * 1.1 + 1e-9 else "평균이 중앙값보다 작아 작은 값 쪽으로 꼬리가 깁니다" if mean_ < med_ * 0.9 - 1e-9 else "평균과 중앙값이 비슷해 한쪽으로 크게 치우치지 않았습니다"
+                    st.info(f"**자동 해석** · '{core.kor(gx)}'의 평균은 {mean_:,.2f}, 중앙값은 {med_:,.2f}입니다. {shape}.")
+                elif kind == "상자 그림":
+                    st.markdown("**이 그래프로 볼 수 있는 것**")
+                    keywords(["이상치가 있는지", "가운데 절반이 놓인 범위", "연체·정상 고객의 차이"])
+                    st.altair_chart(box_chart({c: F[gx][(cls == c).to_numpy()] for c in CLS}, core.kor(gx)), width="stretch")
+                    o = core.iqr_outliers(F[gx])
+                    med = {c: float(F[gx][(cls == c).to_numpy()].median()) for c in CLS}
+                    st.info(f"**자동 해석** · 상자 그림 기준(사분위 범위의 1.5배 밖)으로 경계를 벗어난 고객은 {o['경계 밖 고객 수']:,}명({o['경계 밖 비율']:.2%})입니다. "
+                            f"중앙값은 정상 납부 고객 {med[CLS[0]]:,.2f}, 연체 발생 고객 {med[CLS[1]]:,.2f}입니다. 점은 집단별로 최대 150개만 그렸습니다.")
+                elif kind == "산점도":
+                    st.markdown("**이 그래프로 볼 수 있는 것**")
+                    keywords(["두 변수 사이의 패턴", "함께 커지는지", "연체 고객이 몰린 영역"])
+                    n_s = min(3000, len(F))
+                    idx = F.sample(n_s, random_state=42).index
+                    d = pd.DataFrame({"x": F.loc[idx, gx].astype(float), "y": F.loc[idx, gy].astype(float), "연체 여부": cls.loc[idx]})
+                    ch = alt.Chart(d).mark_circle(size=22, opacity=0.45).encode(
+                        x=alt.X("x:Q", title=core.kor(gx)), y=alt.Y("y:Q", title=core.kor(gy)),
+                        color=alt.Color("연체 여부:N", scale=CLS_COLOR, legend=alt.Legend(orient="top", title=None)),
+                        tooltip=[alt.Tooltip("x:Q", format=num_fmt(d["x"]), title=core.kor(gx)), alt.Tooltip("y:Q", format=num_fmt(d["y"]), title=core.kor(gy)), "연체 여부:N"])
+                    st.altair_chart(ch.properties(height=380).interactive(), width="stretch")
+                    r = float(F[gx].astype(float).corr(F[gy].astype(float))) if gx != gy else 1.0
+                    strength = "강한" if abs(r) >= 0.7 else "중간 정도의" if abs(r) >= 0.3 else "약한"
+                    st.info(f"**자동 해석** · 두 변수의 상관계수는 {r:.2f}로 {strength} {'양의' if r >= 0 else '음의'} 관계입니다(학습용 전체 기준). "
+                            f"그래프에는 무작위로 뽑은 {n_s:,}명만 그렸습니다. 마우스 휠로 확대하고 끌어서 옮길 수 있습니다.")
+                elif kind == "막대 그래프":
+                    st.markdown("**이 그래프로 볼 수 있는 것**")
+                    keywords(["값(구간)별 고객 수", "집단별 연체율 차이", "평균보다 위험한 집단"])
+                    t = core.bin_rates(F[gx], y)
+                    if bar_y == "다음 달 연체율":
+                        st.altair_chart(rate_chart(t, base, core.kor(gx), 360), width="stretch")
+                        st.info("**자동 해석** · " + core.describe_rates(t, base, core.kor(gx)))
+                    else:
+                        ch = alt.Chart(t).mark_bar(color=BLUE, cornerRadiusTopLeft=4, cornerRadiusTopRight=4).encode(
+                            x=alt.X("구간:N", sort=list(t["구간"]), title=core.kor(gx), axis=alt.Axis(labelAngle=0, labelLimit=190, labelOverlap=False, labelExpr="split(datum.label, ' ~ ')")),
+                            y=alt.Y("고객 수:Q", title="고객 수(명)"), tooltip=["구간:N", alt.Tooltip("고객 수:Q", format=","), alt.Tooltip("연체율:Q", format=".2%")])
+                        st.altair_chart((ch + ch.mark_text(dy=-8, color="#191919").encode(text=alt.Text("고객 수:Q", format=","))).properties(height=360), width="stretch")
+                        top = t.loc[t["고객 수"].idxmax()]
+                        st.info(f"**자동 해석** · 고객이 가장 많은 구간은 '{top['구간']}'로 {int(top['고객 수']):,}명({top['고객 수'] / len(F):.2%})입니다.")
+                else:
+                    st.markdown("**이 그래프로 볼 수 있는 것**")
+                    keywords(["시간에 따른 변화", "연체 고객과 정상 고객의 차이", "언제부터 벌어지는지"])
+                    months = ["5개월 전", "4개월 전", "3개월 전", "2개월 전", "1개월 전", "최근 달"]
+                    cols_m = {LINES[0]: core.PAY[::-1], LINES[1]: core.BILL[::-1], LINES[2]: core.PAID[::-1]}[line_what]
+                    rows = []
+                    for c_ in CLS:
+                        part = F.loc[(cls == c_).to_numpy(), cols_m]
+                        vals = (part > 0).mean() * 100 if line_what == LINES[0] else part.mean()
+                        rows.append(pd.DataFrame({"달": months, "값": vals.to_numpy(), "다음 달": c_}))
+                    d = pd.concat(rows)
+                    ytitle = "연체 중인 고객 비율(%)" if line_what == LINES[0] else f"평균 금액({cfg['unit_name']})"
+                    ch = alt.Chart(d).mark_line(point=alt.OverlayMarkDef(size=70), strokeWidth=2.5).encode(
+                        x=alt.X("달:N", sort=months, title=None, axis=alt.Axis(labelAngle=0)), y=alt.Y("값:Q", title=ytitle),
+                        color=alt.Color("다음 달:N", scale=CLS_COLOR, legend=alt.Legend(orient="top", title="다음 달 결과")),
+                        tooltip=["달:N", "다음 달:N", alt.Tooltip("값:Q", format=",.2f")])
+                    st.altair_chart(ch.properties(height=360), width="stretch")
+                    first = d[d["달"] == months[0]].set_index("다음 달")["값"]; last = d[d["달"] == months[-1]].set_index("다음 달")["값"]
+                    unit_ = "%" if line_what == LINES[0] else ""
+                    st.info(esc(f"**자동 해석** · 다음 달 연체가 발생한 고객은 {months[0]} {first[CLS[1]]:,.2f}{unit_}에서 최근 달 {last[CLS[1]]:,.2f}{unit_}로, "
+                                f"정상 납부 고객은 {first[CLS[0]]:,.2f}{unit_}에서 {last[CLS[0]]:,.2f}{unit_}로 움직였습니다. 두 선의 간격이 벌어지는 시점을 보세요."))
+            st.caption("모든 그래프는 학습용 데이터로 그립니다. 그래프 위에 마우스를 올리면 값이 보입니다.")
 
-        st.divider()
-        st.markdown("#### 변수와 연체의 관련성 한눈에 보기")
-        cols_ = core.FEATURES + extra
-        cr = F[cols_].corrwith(pd.Series(y.values, index=F.index)).rename("상관계수").reset_index().rename(columns={"index": "변수"})
-        cr["이름"] = cr["변수"].map(label)
-        cr["방향"] = np.where(cr["상관계수"] >= 0, "클수록 연체가 많음", "클수록 연체가 적음")
-        ch = alt.Chart(cr).mark_bar(cornerRadiusEnd=4).encode(
-            y=alt.Y("이름:N", sort=alt.EncodingSortField("상관계수", order="descending"), title=None, axis=alt.Axis(labelLimit=260, labelOverlap=False)),
-            x=alt.X("상관계수:Q", title="다음 달 연체와의 상관계수"),
-            color=alt.Color("방향:N", scale=alt.Scale(domain=["클수록 연체가 많음", "클수록 연체가 적음"], range=[ORANGE, BLUE]), legend=alt.Legend(orient="top", title=None)),
-            tooltip=["이름:N", alt.Tooltip("상관계수:Q", format=".2f")]).properties(height=30 * len(cr))
-        st.altair_chart(ch, width="stretch")
-        st.caption("상관계수는 직선 관계만 보여 줍니다. 관련이 있다는 뜻이지 원인이라는 뜻은 아닙니다.")
+        # ── 변수 목록과 자료형 ──
+        with t_list:
+            st.markdown("#### 변수 목록과 자료형")
+            st.write("변수가 수치형인지 범주형인지, 빈칸이 얼마나 있는지에 따라 전처리 방법이 달라집니다. 결측은 값을 채우기 **전** 학습용 원본에서 셌습니다.")
+            ov = core.var_overview(P["R_tr"], F, cands)
+            ov.insert(2, "모형 입력", np.where(ov["변수"].isin(in_model), "넣음", "-"))
+            k = st.columns(4)
+            card(k[0], "변수 후보", f"{len(ov):,}개", f"원본 {int((ov['구분'] == '원본').sum()):,}개 + 파생 {int((ov['구분'] == '파생').sum()):,}개")
+            card(k[1], "수치형(연속)", f"{int((ov['유형'] == '수치형(연속)').sum()):,}개", "금액, 비율")
+            card(k[2], "순서형·범주형", f"{int((ov['유형'] != '수치형(연속)').sum()):,}개", "개월·횟수, 코드")
+            card(k[3], "결측이 있는 변수", f"{int((ov['결측 수'] > 0).sum()):,}개", "3단계 결측치 탭에서 처리 확인")
+            st.write("")
+            table(ov, {"결측 수": "{:,}", "결측 비율": "{:.2%}", "고유값 수": "{:,}"}, height=390)
+            a, b = st.columns([1.3, 1])
+            with a:
+                st.markdown("**변수 유형 분포**")
+                tc = ov.groupby(["유형", "구분"]).size().reset_index(name="변수 수")
+                ch = alt.Chart(tc).mark_bar(cornerRadiusEnd=4, stroke="white", strokeWidth=2).encode(
+                    y=alt.Y("유형:N", title=None, sort="-x", axis=alt.Axis(labelLimit=220, labelOverlap=False)), x=alt.X("변수 수:Q", title="변수 수(개)", axis=alt.Axis(tickMinStep=1)),
+                    color=alt.Color("구분:N", scale=alt.Scale(domain=["원본", "파생"], range=[BLUE, AQUA]), legend=alt.Legend(orient="top", title=None)),
+                    order=alt.Order("구분:N"), tooltip=["유형:N", "구분:N", "변수 수:Q"])
+                st.altair_chart(ch.properties(height=alt.Step(38)), width="stretch")
+            with b:
+                st.markdown("**유형에 따라 달라지는 처리**")
+                st.write("- **수치형(연속)**: 금액과 비율. 단위가 달라 표준화가 필요합니다.\n"
+                         "- **순서형(개월·횟수)**: 코드처럼 보이지만 클수록 위험하다는 순서가 있어 숫자 그대로 씁니다.\n"
+                         "- **범주형(순서 없음)**: 성별·학력·결혼. 넣을 때는 원-핫 인코딩이 필요합니다.\n"
+                         "- **범주형(0/1)**: 이미 0과 1이라 그대로 씁니다.")
+
+        # ── 주목할 고객군 ──
+        with t_seg:
+            st.markdown("#### 주목할 고객군")
+            seg = core.watch_segments(F, y)
+            st.write(f"**지금은 연체가 아니라서 기존 방식(연체 중인 고객만 연락)에서는 빠지는데**, 다음 달 연체율이 높은 집단입니다. "
+                     f"비교 기준은 지금 연체가 아닌 고객의 평균 연체율 {seg.attrs['ok_rate']:.2%}입니다.")
+            if len(seg):
+                cols = st.columns(len(seg))
+                for c, (_, r) in zip(cols, seg.iterrows()):
+                    c.markdown(f"<div class='card'><div class='sub'>{r['고객군']}</div><div class='big'>{r['연체율']:.2%}</div>"
+                               f"<div class='sub'>{int(r['고객 수']):,}명 · 정상 고객 평균의 {r['지금 정상인 고객 평균 대비']:,.2f}배</div></div>", unsafe_allow_html=True)
+                st.markdown("<div class='bar'>이 고객들이 바로 '연체 전에 먼저 연락'해야 하는 대상입니다. 6단계 명단에서 사유와 함께 나옵니다.</div>", unsafe_allow_html=True)
+            else:
+                st.write("이 데이터에서는 뚜렷한 고객군이 보이지 않습니다.")
+
+        # ── 상관 ──
+        with t_corr:
+            st.markdown("#### 변수와 연체의 관련성 한눈에 보기")
+            cr = F[cands].astype(float).corrwith(pd.Series(y.values, index=F.index)).rename("상관계수").reset_index().rename(columns={"index": "변수"})
+            cr["이름"] = cr["변수"].map(label)
+            cr["방향"] = np.where(cr["상관계수"] >= 0, "클수록 연체가 많음", "클수록 연체가 적음")
+            only = st.checkbox("모형에 넣은 변수만 보기", True)
+            if only:
+                cr = cr[cr["변수"].isin(in_model)]
+            ch = alt.Chart(cr).mark_bar(cornerRadiusEnd=4).encode(
+                y=alt.Y("이름:N", sort=alt.EncodingSortField("상관계수", order="descending"), title=None, axis=alt.Axis(labelLimit=280, labelOverlap=False)),
+                x=alt.X("상관계수:Q", title="다음 달 연체와의 상관계수"),
+                color=alt.Color("방향:N", scale=alt.Scale(domain=["클수록 연체가 많음", "클수록 연체가 적음"], range=[ORANGE, BLUE]), legend=alt.Legend(orient="top", title=None)),
+                tooltip=["이름:N", alt.Tooltip("상관계수:Q", format=".2f")]).properties(height=max(120, 28 * len(cr)))
+            st.altair_chart(ch, width="stretch")
+            st.caption("상관계수는 직선 관계만 보여 줍니다. 관련이 있다는 뜻이지 원인이라는 뜻은 아닙니다.")
 
 
 # ══════════════════════════════════════════════════════════════
-# 3. 전처리·가정 설정
+# 3. 전처리·변수·가정
 # ══════════════════════════════════════════════════════════════
 elif page == PAGES[2]:
-    header("3단계", "전처리와 가정 설정", "데이터를 어떻게 나누고 다듬었는지 확인하고, 연락 비용과 효과에 대한 가정을 정합니다.")
+    header("3단계", "전처리, 변수 선정, 가정 설정", "데이터를 어떻게 나누고 다듬었는지 항목별로 확인하고, 모형에 넣을 변수와 연락 비용·효과 가정을 정합니다.", "값은 학습용에서만 계산")
     if need_data() and (P := get_prep()):
-        st.markdown("#### 데이터 분할")
-        sp = pd.DataFrame({"세트": ["학습용(Train)", "검증용(Valid)", "평가용(Test)"],
-                           "역할": ["모형 학습, 탐색, 전처리 값 계산", "모형·설정·cut-off 선택", "모든 선택이 끝난 뒤 최종 확인(한 번만)"],
-                           "고객 수": [len(P["y_tr"]), len(P["y_va"]), len(P["y_te"])],
-                           "연체 고객": [int(P["y_tr"].sum()), int(P["y_va"].sum()), int(P["y_te"].sum())],
-                           "연체율": [P["y_tr"].mean(), P["y_va"].mean(), P["y_te"].mean()]})
-        table(sp, {"고객 수": "{:,}", "연체 고객": "{:,}", "연체율": "{:.2%}"})
-        st.caption("층화 추출로 6:2:2로 나눴습니다. 세 세트의 연체율이 같게 유지되어, 검증용·평가용 성과가 실제 고객 구성에서의 성과를 그대로 반영합니다. 세 세트에 겹치는 고객은 없습니다.")
+        F, y = P["F_tr"], P["y_tr"]
+        cands = [c for c in core.CANDIDATES if c in F.columns]
+        t_split, t_na, t_out, t_num, t_enc, t_var, t_cost = st.tabs(["데이터 분할", "결측치", "이상치", "수치형 변환", "인코딩", "변수 선정", "비용·효과 가정"])
 
-        st.markdown("#### 전처리 내용")
-        pre = pd.DataFrame([
-            ("값이 같은 행", "삭제하지 않음", "고객번호가 다르면 다른 고객으로 봄"),
-            ("상환상태 0 이하 값(-2, -1, 0)", "모두 0(연체 없음)으로 합침", "세 값의 연체율에 순서가 없음. 1 이상은 연체 개월 수라 그대로 둠"),
-            ("과납(청구액 음수)", "원래 값 유지", "과납 고객과 청구액 0인 고객은 연체율이 다른 집단"),
-            ("금액 변수의 큰 값", "자르지 않고 유지", "계산으로 생긴 값이 아니라 실제 고객 정보"),
-            ("상환 비율(2개)", "1을 넘으면 1로, 갚을 금액이 없던 달도 1", "1이면 이미 전액 상환. 그 이상의 크기는 직전 청구액이 작아서 생긴 숫자"),
-            ("단위 맞추기", "표준화(평균 0, 표준편차 1)", "평균·표준편차는 학습용에서만 계산"),
-            ("빈칸", f"금액은 학습용 중앙값, 상환상태는 학습용 최빈값 (채운 고객: 학습 {P['filled']['tr']:,}명, 검증 {P['filled']['va']:,}명, 평가 {P['filled']['te']:,}명)", "금액은 한쪽으로 치우쳐 평균보다 중앙값이 대표적"),
-            ("정보 부족 고객", f"핵심 항목 절반 이상이 비면 분석에서 분리 ({len(P['lack']):,}명)", "추측으로 채운 값으로 연락 순서를 정하지 않기 위함"),
-            ("연체 고객이 적은 불균형", "고객 수를 인위적으로 맞추지 않고 cut-off로 조정", "확률이 실제 비율에 맞아야 돈으로 계산할 수 있음"),
-        ], columns=["항목", "처리", "이유"])
-        table(pre)
-        with st.expander("모형에 넣는 변수 14개와 제외한 변수"):
-            st.write("**넣는 변수**: " + ", ".join(core.kor(f) for f in core.FEATURES))
-            st.write("**제외한 변수**: 성별·결혼 여부·나이(연체와 관련성이 낮고, 금융위원회 금융분야 AI 가이드라인의 공정성 원칙에 따라 차별 소지를 없앰), "
-                     "학력(감사원이 2012년 학력별 신용평가를 부적절하다고 지적), 과거 달의 청구액·상환상태·상환액(최근 달과 거의 같은 정보라 파생 변수로 요약).")
+        with t_split:
+            st.markdown("#### 데이터 분할")
+            sp = pd.DataFrame({"세트": ["학습용(Train)", "검증용(Valid)", "평가용(Test)"],
+                               "역할": ["모형 학습, 탐색, 전처리 값 계산", "모형·설정·cut-off 선택", "모든 선택이 끝난 뒤 최종 확인(한 번만)"],
+                               "고객 수": [len(P["y_tr"]), len(P["y_va"]), len(P["y_te"])],
+                               "연체 고객": [int(P["y_tr"].sum()), int(P["y_va"].sum()), int(P["y_te"].sum())],
+                               "연체율": [P["y_tr"].mean(), P["y_va"].mean(), P["y_te"].mean()]})
+            table(sp, {"고객 수": "{:,}", "연체 고객": "{:,}", "연체율": "{:.2%}"})
+            st.caption(f"층화 추출로 {100 - setup['valid_pct'] - setup['test_pct']} : {setup['valid_pct']} : {setup['test_pct']}로 나눴습니다. 세 세트의 연체율이 같게 유지되어, 검증용·평가용 성과가 실제 고객 구성에서의 성과를 그대로 반영합니다. "
+                       f"세 세트에 겹치는 고객은 없습니다. 비율은 **{PAGES[0]}**에서 바꿀 수 있습니다.")
+            st.markdown("<div class='bar'>아래 탭의 대체값, 평균, 표준편차, 인코딩 값 목록은 모두 학습용에서만 계산하고 검증용·평가용에는 그대로 적용합니다.</div>", unsafe_allow_html=True)
 
-        st.divider()
-        st.markdown("#### 비용과 효과 가정")
-        st.warning("아래 값은 공개 자료와 해외 연구를 참고한 **분석용 가정**입니다. 실제 도입 시에는 협력 금융사의 단가, 인력, 고객 반응 자료에 맞춰 조정해야 합니다. 값을 바꾸면 5~6단계 결과가 바로 다시 계산됩니다.")
-        a, b, c = st.columns(3)
-        with a:
-            st.markdown("**1단계: 문자·앱 알림**")
-            cfg["sms_krw"] = st.number_input("문자 1건 비용(원)", 0.0, 1000.0, float(cfg["sms_krw"]), 1.0, help="기업용 장문 문자 공개 요금표 최저 27.1~29.6원(삼성SDS, 2023.3.1 시행 약관). 비교값 25원, 40원")
-            cfg["sms_eff_pct"] = st.number_input("문자로 연체를 막는 비율(%)", 0.0, 100.0, float(cfg["sms_eff_pct"]), 1.0, help="해외 실험에서 약 7~14%. 일반 문자는 효과가 없었다는 실험도 있어 0%도 확인해 보세요.")
-        with b:
-            st.markdown("**2단계: 담당자 개별 안내**")
-            cfg["call_krw"] = st.number_input("개별 안내 1명 비용(원)", 0.0, 100000.0, float(cfg["call_krw"]), 100.0, help="5분 × 시간당 18,000원으로 가정. 다시 거는 경우를 고려하면 3,000원")
-            cfg["call_mult"] = st.number_input("개별 안내 효과 (문자의 몇 배)", 1.0, 10.0, float(cfg["call_mult"]), 0.5, help="직접 비교한 실험은 없음. 간접 근거의 범위는 1~4배. 1배면 개별 안내를 할 이유가 없어집니다.")
-            cfg["false_krw"] = st.number_input("정상 고객에게 안내했을 때 추가 손해(원)", 0.0, 100000.0, float(cfg["false_krw"]), 100.0, help="고객 불만 비용. 근거 자료가 없어 기본 0원")
-        with c:
-            st.markdown("**손실과 인력**")
-            cfg["loss_pct"] = st.number_input("연체 시 손실률(청구액의 %)", 0.0, 100.0, float(cfg["loss_pct"]), 1.0, help="저축은행은 1개월 이상 연체 시 충당금 최저 적립률이 1%에서 10%로 올라 9%p가 추가 비용. 3개월 이상 20%, 바젤 기준 부도 시 45%")
-            cfg["cap_pct"] = st.number_input("개별 안내 가능 인원(고객의 %)", 0.1, 100.0, float(cfg["cap_pct"]), 0.5, help="담당자가 한 달에 직접 안내할 수 있는 고객 비율")
-            if st.button("기본값으로 되돌리기"):
-                for k_ in ["sms_krw", "call_krw", "loss_pct", "sms_eff_pct", "call_mult", "false_krw", "cap_pct"]:
-                    cfg[k_] = DEFAULT_CFG[k_]
-                st.rerun()
-        C = cost_dict()
-        st.caption(esc(f"데이터 단위로 바꾸면: 문자 1건 {C['sms_cost']:,.2f} {cfg['unit_name']}, 개별 안내 1명 {C['call_cost']:,.2f} {cfg['unit_name']} (데이터 1단위 = {cfg['krw_per_unit']:,.2f}원). "
-                       f"개별 안내의 예방 효과는 {core.call_effect(C):.0%}로 계산됩니다."))
-        ex_e = float(np.median(P["e_va"][P["e_va"] > 0])) if (P["e_va"] > 0).any() else 0.0
-        be = float(core.breakeven_prob(np.array([ex_e]), C)[0])
-        st.info(esc(f"**이 가정의 뜻** · 청구액이 {money(ex_e)}(중앙값)인 고객은 연체 확률이 {be:.2%} 이상이면 개별 안내하는 것이 이득입니다. "
-                    "청구액이 클수록 이 기준은 낮아집니다. 그래서 확률만이 아니라 금액까지 함께 봅니다."))
+        with t_na:
+            st.markdown("#### 결측치: 빈칸이 얼마나 있고 어떻게 채우나요")
+            raw_cols = [c for c in core.ORIGINAL if c in P["R_tr"].columns]
+            na = pd.DataFrame({"변수": [core.kor(c) for c in raw_cols], "학습용": [int(P["R_tr"][c].isna().sum()) for c in raw_cols],
+                               "검증용": [int(P["R_va"][c].isna().sum()) for c in raw_cols], "평가용": [int(P["R_te"][c].isna().sum()) for c in raw_cols]})
+            na["합계"] = na[["학습용", "검증용", "평가용"]].sum(axis=1)
+            k = st.columns(4)
+            card(k[0], "빈칸이 있는 변수", f"{int((na['합계'] > 0).sum()):,}개", f"원본 변수 {len(raw_cols):,}개 중")
+            card(k[1], "빈칸 수", f"{int(na['합계'].sum()):,}칸", "세 세트 합계")
+            card(k[2], "값을 채운 고객", f"{P['filled']['tr'] + P['filled']['va'] + P['filled']['te']:,}명", f"학습 {P['filled']['tr']:,} · 검증 {P['filled']['va']:,} · 평가 {P['filled']['te']:,}")
+            card(k[3], "정보 부족 고객", f"{len(P['lack']):,}명", "채우지 않고 분리")
+            st.write("")
+            if (na["합계"] > 0).any():
+                table(na[na["합계"] > 0].sort_values("합계", ascending=False), {c: "{:,}" for c in ["학습용", "검증용", "평가용", "합계"]})
+            else:
+                st.success("이 데이터에는 빈칸이 없습니다. 아래 방법은 빈칸이 있는 파일을 올렸을 때 자동으로 적용됩니다. (6단계 예시 파일에는 일부러 빈칸을 넣어 두었습니다.)")
+            fill = P["fill"]
+            how = pd.DataFrame([
+                ("신용한도", "학습용 중앙값", "금액이 한쪽으로 치우쳐 평균은 고액 고객에게 끌려감", f"{fill['LIMIT_BAL']:,.0f}"),
+                ("청구액 6개", "학습용 중앙값", "크게 치우친 금액", f"최근 달 {fill['BILL_AMT1']:,.0f}"),
+                ("상환액 6개", "학습용 중앙값", "크게 치우친 금액", f"최근 달 {fill['PAY_AMT1']:,.0f}"),
+                ("상환상태 6개", "학습용 최빈값", "순서가 있는 코드라 평균은 뜻이 없음", f"최근 달 {fill['PAY_0']:,.0f}"),
+                ("핵심 항목(상환상태 6 + 청구액 6)이 절반 이상 빈 고객", "채우지 않고 '정보 부족'으로 분리", "추측으로 채운 값으로 연락 순서를 정하지 않기 위함", "-"),
+            ], columns=["대상", "채우는 방법", "이유", "이 데이터에서 구한 대체값"])
+            st.markdown("**채우는 방법** (대체값은 학습용에서만 계산)")
+            table(how)
+
+        with t_out:
+            st.markdown("#### 이상치: 큰 값을 어떻게 다뤘나요")
+            num_c = [c for c in ["BILL_AMT1", "LIMIT_BAL", "PAY_AMT1", "UTIL", "BILL_TREND", "PAY_RATIO", "PAY_RATIO6"] if c in F.columns]
+            left, right = st.columns([1, 2.4])
+            with left:
+                oc = st.selectbox("변수 선택", num_c, format_func=core.kor, key="out_var")
+                o = core.iqr_outliers(F[oc])
+                st.markdown(f"<div class='card'><div class='sub'>상자 그림 기준 경계 밖 고객</div><div class='big'>{o['경계 밖 고객 수']:,}명</div><div class='sub'>학습용의 {o['경계 밖 비율']:.2%}</div></div>", unsafe_allow_html=True)
+            with right:
+                st.altair_chart(box_chart({"학습용 전체": F[oc]}, core.kor(oc), 150), width="stretch")
+                table(pd.DataFrame([o]).drop(columns=["경계 밖 고객 수", "경계 밖 비율"]), {c: "{:,.2f}" for c in ["최솟값", "1사분위", "중앙값", "3사분위", "최댓값", "아래 경계", "위 경계"]})
+            if oc in ("PAY_RATIO", "PAY_RATIO6"):
+                st.info("**처리** · 상환 비율은 1을 넘으면 1로 맞췄습니다. 1이면 이미 전액 상환이고, 그보다 큰 숫자는 직전 청구액이 아주 작아서 나눗셈이 커진 결과일 뿐 상환 능력의 차이가 아니기 때문입니다.")
+            else:
+                st.info("**처리** · 금액 변수는 큰 값이 있어도 자르지 않고 그대로 둡니다. 계산으로 생긴 값이 아니라 실제 고객의 정보이기 때문입니다. 경계 밖이라고 해서 틀린 값이라는 뜻은 아닙니다.")
+            b2 = F["BILL_AMT2"]; ratio_raw = (F["PAY_AMT1"] / b2.where(b2 > 0))
+            k = st.columns(4)
+            card(k[0], "상환 비율: 처리 전 최댓값", f"{ratio_raw.max():,.2f}배", "최근 상환액 ÷ 직전 청구액")
+            card(k[1], "1배를 넘는 고객", f"{int((ratio_raw > 1).sum()):,}명", "1로 맞춤(고객은 삭제하지 않음)")
+            card(k[2], "갚을 금액이 없던 고객", f"{int((b2 <= 0).sum()):,}명", "'갚을 것이 없음 = 1'로 정함")
+            card(k[3], "처리 후 최댓값", f"{F['PAY_RATIO'].max():,.2f}", "0(안 갚음) ~ 1(다 갚음)")
+            st.caption("판단 기준은 '큰 값이 계산 때문에 생겼는가, 실제 고객의 값인가'입니다. 상환 비율의 큰 값은 나눗셈 때문에, 금액의 큰 값은 실제로 그런 고객이 있어서 생깁니다.")
+
+        with t_num:
+            st.markdown("#### 수치형 변환: 숫자로 바꾸고, 새 변수를 만들고, 단위를 맞춥니다")
+            st.markdown("**① 글자로 들어온 값을 숫자로**")
+            st.write("엑셀에서 숫자가 글자로 저장되었거나 'N/A' 같은 글자가 섞여 있어도 멈추지 않습니다. 숫자로 바꿀 수 있으면 바꾸고, 바꿀 수 없으면 빈칸으로 보고 결측치 방법으로 채웁니다.")
+            st.markdown("**② 원본 변수로 새 변수 만들기 (고객 한 명의 값만으로 계산)**")
+            table(pd.DataFrame([(core.kor(c), VAR_HELP[c], "넣음" if c in setup["features"] else "-") for c in core.DERIVED], columns=["파생 변수", "계산 방법과 뜻", "모형 입력"]))
+            st.markdown("**③ 표준화: 단위가 다른 변수를 평균 0, 표준편차 1로**")
+            X = core.design(F, P["features"], P["levels"])
+            sc = pd.DataFrame({"변수": [core.kor(c) for c in X.columns], "학습용 평균": P["scaler"].mean_, "학습용 표준편차": P["scaler"].scale_,
+                               "표준화 전 최솟값": X.min().to_numpy(), "표준화 전 최댓값": X.max().to_numpy()})
+            Z = P["scaler"].transform(X)
+            sc["표준화 후 최솟값"], sc["표준화 후 최댓값"] = Z.min(axis=0), Z.max(axis=0)
+            table(sc, {c: "{:,.2f}" for c in sc.columns[1:]}, height=320)
+            st.caption("신용한도는 수십만 단위, 한도 사용률은 0~1 단위입니다. 단위를 맞추지 않으면 로지스틱 회귀와 신경망이 숫자가 큰 변수에 끌려갑니다. "
+                       "평균과 표준편차는 학습용에서만 계산합니다. 중앙값 기준(로버스트) 방식은 값이 좁은 구간에 몰린 변수에서 극단값이 오히려 커져 쓰지 않았습니다.")
+
+        with t_enc:
+            st.markdown("#### 인코딩: 코드로 된 변수를 모형이 읽을 수 있게")
+            st.markdown("**① 상환상태 코드 → 연체 개월 수 (순서형)**")
+            rawc = pd.Series(F["PAY_0_RAW"].to_numpy(), dtype=float)
+            g = pd.DataFrame({"코드": rawc, "y": y.to_numpy()}).groupby("코드")["y"].agg(["size", "mean"]).reset_index()
+            g.columns = ["원래 코드", "고객 수", "연체율"]
+            g["바꾼 값(연체 개월 수)"] = g["원래 코드"].clip(lower=0)
+            g["뜻"] = np.where(g["원래 코드"] <= 0, "연체 없음", g["원래 코드"].map(lambda v: f"{v:,.0f}개월 연체"))
+            a, b = st.columns([1, 1.3])
+            with a:
+                table(g, {"원래 코드": "{:,.0f}", "고객 수": "{:,}", "연체율": "{:.2%}", "바꾼 값(연체 개월 수)": "{:,.0f}"})
+            with b:
+                d = g.assign(연체율_pct=g["연체율"] * 100, 코드=g["원래 코드"].map(lambda v: f"{v:,.0f}"), 묶음=np.where(g["원래 코드"] <= 0, "0으로 합친 값", "그대로 둔 값"))
+                ch = alt.Chart(d).mark_bar(cornerRadiusTopLeft=4, cornerRadiusTopRight=4).encode(
+                    x=alt.X("코드:N", sort=list(d["코드"]), title="가장 최근 달 상환상태의 원래 코드", axis=alt.Axis(labelAngle=0)), y=alt.Y("연체율_pct:Q", title="다음 달 연체율(%)"),
+                    color=alt.Color("묶음:N", scale=alt.Scale(domain=["0으로 합친 값", "그대로 둔 값"], range=[GRAY, BLUE]), legend=alt.Legend(orient="top", title=None)),
+                    tooltip=["코드:N", alt.Tooltip("고객 수:Q", format=","), alt.Tooltip("연체율:Q", format=".2%")])
+                st.altair_chart(ch.properties(height=300), width="stretch")
+            st.info("**판단** · 0 이하 코드(-2, -1, 0)는 공식 설명서에 뜻이 다 나와 있지 않고 연체율에도 순서가 없어, 모두 '연체 없음(0)'으로 합쳤습니다. "
+                    "1 이상은 연체 개월 수라 길수록 연체율이 차례로 커지므로 숫자 그대로 씁니다.")
+            st.markdown("**② 순서 없는 범주형(성별·학력·결혼) → 원-핫 인코딩**")
+            st.write("이 변수들은 추천 변수에서 빠져 있습니다. '변수 선정' 탭에서 직접 넣으면, 숫자의 크기에 뜻이 없으므로 값마다 0/1 열로 펼쳐서 넣습니다. 값 목록은 학습용에서만 정합니다.")
+            enc_rows = []
+            for f_ in core.NOMINAL:
+                if f_ in F.columns:
+                    lv = sorted(F[f_].dropna().unique().tolist())
+                    names = [core.VALUE_NAMES[f_].get(int(v), str(v)) for v in lv]
+                    enc_rows.append((core.kor(f_), ", ".join(f"{int(v)} = {n}" for v, n in zip(lv, names)), names[0], ", ".join(f"{core.kor(f_)}: {n}" for n in names[1:]),
+                                     "넣음" if f_ in setup["features"] else "-"))
+            if enc_rows:
+                table(pd.DataFrame(enc_rows, columns=["변수", "값", "기준(열을 만들지 않는 값)", "만들어지는 0/1 열", "모형 입력"]))
+            else:
+                st.caption("이 파일에는 성별·학력·결혼 열이 없습니다.")
+            st.markdown(f"**지금 모형에 들어가는 열 {len(P['columns']):,}개**")
+            keywords([core.kor(c) for c in P["columns"]])
+
+        with t_var:
+            st.markdown("#### 변수 선정: 추천 14개에서 시작해 직접 넣고 뺄 수 있습니다")
+            st.write("원본 23개와 파생 9개를 합친 후보 중에서, 분석 검증 노트북에서 근거를 확인해 고른 **추천 14개**가 미리 선택되어 있습니다. "
+                     "바꾸면 전처리부터 모형 학습까지 같은 절차로 다시 계산합니다.")
+            corr = F[cands].astype(float).corrwith(pd.Series(y.values, index=F.index))
+            ev = pd.DataFrame({"변수": [core.kor(c) for c in cands], "구분": ["파생" if c in core.DERIVED else "원본" for c in cands],
+                               "추천": ["추천" if c in core.FEATURES else "-" for c in cands], "지금 선택": ["넣음" if c in setup["features"] else "-" for c in cands],
+                               "연체와의 상관계수": corr.to_numpy(), "근거": [REC_WHY[c] if c in core.FEATURES else exc_why(c) for c in cands]})
+
+            def _rec_vars():
+                st.session_state["var_pick"] = list(core.FEATURES)
+
+            st.session_state.setdefault("var_pick", [c for c in setup["features"] if c in cands])
+            with st.form("var_form"):
+                pick = st.multiselect("모형에 넣을 변수", cands, format_func=lambda c: core.kor(c) + (" ★" if c in core.FEATURES else ""), key="var_pick",
+                                      help="★는 추천 변수입니다. 지우거나 목록에서 골라 추가한 뒤 아래 버튼을 눌러야 반영됩니다.")
+                f1, f2, _ = st.columns([1, 1.2, 2])
+                apply_ = f1.form_submit_button("이 변수로 적용", type="primary", width="stretch")
+                f2.form_submit_button("추천 14개로 되돌리기", on_click=_rec_vars, width="stretch")
+            if apply_:
+                if not pick:
+                    st.error("변수를 1개 이상 선택해 주세요.")
+                elif list(pick) != list(setup["features"]):
+                    setup["features"] = list(pick)
+                    st.session_state["trained_key"] = None
+                    st.rerun()
+            pending = list(st.session_state.get("var_pick", [])) != list(setup["features"])
+            if pending:
+                st.warning("선택을 바꿨지만 아직 적용하지 않았습니다. '이 변수로 적용'을 누르면 반영됩니다.")
+            is_rec = set(setup["features"]) == set(core.FEATURES)
+            vif = core.vif_table(core.design(F, P["features"], P["levels"]))
+            k = st.columns(4)
+            card(k[0], "지금 넣는 변수", f"{len(setup['features']):,}개", "추천 14개 그대로" if is_rec else "추천과 다르게 바꿈")
+            card(k[1], "추천 중 뺀 변수", f"{len(set(core.FEATURES) - set(setup['features'])):,}개", "")
+            card(k[2], "추천 밖에서 넣은 변수", f"{len(set(setup['features']) - set(core.FEATURES)):,}개", "")
+            card(k[3], "겹침 정도(VIF 최댓값)", f"{vif.max():,.2f}", f"{core.kor(vif.idxmax())} · 10 이상이면 겹침")
+            st.write("")
+            demog = [c for c in setup["features"] if c in core.DEMOG]
+            if demog:
+                st.warning("**차별 소지 주의** · " + ", ".join(core.kor(c) for c in demog) + "을(를) 넣었습니다. 금융위원회 금융분야 AI 가이드라인은 특정 집단을 부당하게 차별하지 않는 공정성을 원칙으로 두고, "
+                           "신용정보법 제36조의2는 고객이 자동화된 평가의 이유를 물을 수 있게 합니다. '성별 때문에 먼저 연락했다'는 설명은 받아들여지기 어렵습니다. 비교용으로만 써 주세요.")
+            if vif.max() >= 10:
+                st.warning(f"**겹치는 변수 주의** · {core.kor(vif.idxmax())}의 VIF가 {vif.max():,.2f}로 10 이상입니다. 같은 정보를 담은 변수가 함께 들어가 로지스틱 회귀의 계수(고객별 사유)를 해석하기 어려워집니다.")
+            if not is_rec:
+                st.info("추천과 다른 변수로 바꿨으므로 결과가 보고서의 숫자와 달라집니다. 4단계에서 다시 학습해 주세요.")
+            st.markdown("**후보 변수와 근거**")
+            table(ev, {"연체와의 상관계수": "{:.2f}"}, height=460)
+            st.caption("고른 기준은 세 가지입니다. ① 금융권에서 실제로 보는 개념인가 ② 서로 겹치지 않는가 ③ 국내에 적용할 때 차별 소지가 없는가. "
+                       "상관계수는 학습용에서만 계산했습니다. 데이터에 없어 쓰지 못한 변수(소득, 다른 금융사 대출, 신용점수)는 7단계 한계에 적었습니다.")
+
+        with t_cost:
+            st.markdown("#### 비용과 효과 가정")
+            st.warning("아래 값은 공개 자료와 해외 연구를 참고한 **분석용 가정**입니다. 실제 도입 시에는 협력 금융사의 단가, 인력, 고객 반응 자료에 맞춰 조정해야 합니다. 값을 바꾸면 5~6단계 결과가 바로 다시 계산됩니다.")
+            a, b, c = st.columns(3)
+            with a:
+                st.markdown("**1단계: 문자·앱 알림**")
+                cfg["sms_krw"] = st.number_input("문자 1건 비용(원)", 0.0, 1000.0, float(cfg["sms_krw"]), 1.0, help="기업용 장문 문자 공개 요금표 최저 27.1~29.6원(삼성SDS, 2023.3.1 시행 약관). 비교값 25원, 40원")
+                cfg["sms_eff_pct"] = st.number_input("문자로 연체를 막는 비율(%)", 0.0, 100.0, float(cfg["sms_eff_pct"]), 1.0, help="해외 실험에서 약 7~14%. 일반 문자는 효과가 없었다는 실험도 있어 0%도 확인해 보세요.")
+            with b:
+                st.markdown("**2단계: 담당자 개별 안내**")
+                cfg["call_krw"] = st.number_input("개별 안내 1명 비용(원)", 0.0, 100000.0, float(cfg["call_krw"]), 100.0, help="5분 × 시간당 18,000원으로 가정. 다시 연락하는 경우를 고려하면 3,000원")
+                cfg["call_mult"] = st.number_input("개별 안내 효과 (문자의 몇 배)", 1.0, 10.0, float(cfg["call_mult"]), 0.5, help="직접 비교한 실험은 없음. 간접 근거의 범위는 1~4배. 1배면 개별 안내를 할 이유가 없어집니다.")
+                cfg["false_krw"] = st.number_input("정상 고객에게 안내했을 때 추가 손해(원)", 0.0, 100000.0, float(cfg["false_krw"]), 100.0, help="고객 불만 비용. 근거 자료가 없어 기본 0원")
+            with c:
+                st.markdown("**손실과 인력**")
+                cfg["loss_pct"] = st.number_input("연체 시 손실률(청구액의 %)", 0.0, 100.0, float(cfg["loss_pct"]), 1.0, help="저축은행은 1개월 이상 연체 시 충당금 최저 적립률이 1%에서 10%로 올라 9%p가 추가 비용. 3개월 이상 20%, 바젤 기준 45%")
+                cfg["cap_pct"] = st.number_input("개별 안내 가능 인원(고객의 %)", 0.1, 100.0, float(cfg["cap_pct"]), 0.5, help="담당자가 한 달에 직접 안내할 수 있는 고객 비율")
+                if st.button("기본값으로 되돌리기"):
+                    for k_ in ["sms_krw", "call_krw", "loss_pct", "sms_eff_pct", "call_mult", "false_krw", "cap_pct"]:
+                        cfg[k_] = DEFAULT_CFG[k_]
+                    st.rerun()
+            C = cost_dict()
+            st.caption(esc(f"데이터 단위로 바꾸면: 문자 1건 {C['sms_cost']:,.2f} {cfg['unit_name']}, 개별 안내 1명 {C['call_cost']:,.2f} {cfg['unit_name']} (데이터 1단위 = {cfg['krw_per_unit']:,.2f}원). "
+                           f"개별 안내의 예방 효과는 {core.call_effect(C):.0%}로 계산됩니다."))
+            ex_e = float(np.median(P["e_va"][P["e_va"] > 0])) if (P["e_va"] > 0).any() else 0.0
+            be = float(core.breakeven_prob(np.array([ex_e]), C)[0])
+            st.info(esc(f"**이 가정의 뜻** · 청구액이 {money(ex_e)}(중앙값)인 고객은 연체 확률이 {be:.2%} 이상이면 개별 안내하는 것이 이득입니다. "
+                        "청구액이 클수록 이 기준은 낮아집니다. 그래서 확률만이 아니라 금액까지 함께 봅니다."))
 
 
 # ══════════════════════════════════════════════════════════════
 # 4. 모형 학습·비교
 # ══════════════════════════════════════════════════════════════
 elif page == PAGES[3]:
-    header("4단계", "모형 학습과 비교", "같은 분할, 같은 전처리에서 세 모형을 학습하고 비교합니다. 로지스틱 회귀가 기준 모형입니다.")
+    header("4단계", "모형 학습과 비교", "같은 분할, 같은 전처리에서 세 모형을 학습하고 비교합니다. 로지스틱 회귀가 기준 모형입니다. 모형별 탭에서는 설정과 cut-off를 직접 바꿔 볼 수 있습니다.", "선택은 검증용으로만")
     T = get_model()
     if T:
         C = cost_dict()
         D = core.decide(T, C, cfg["cap_pct"] / 100)
         best = T["best"]
-        st.markdown("#### 최종 모형")
-        k = st.columns([1.3, 1, 1, 1])
-        card(k[0], "선택한 모형", core.MODEL_NAMES[D["chosen"]].split("(")[0], best[D["chosen"]]["설정"])
-        te = D["perf"][(D["perf"]["모형"] == core.MODEL_NAMES[D["chosen"]]) & (D["perf"]["데이터"] == "평가용(Test)")].iloc[0]
-        card(k[1], "평가용 AUC", f"{te['AUC']:.4f}", "1에 가까울수록 좋음")
-        card(k[2], "평가용 민감도 (cut-off 0.50)", f"{te['민감도(재현율)']:.2f}", "연체 고객 중 찾아낸 비율")
-        card(k[3], "평가용 정확도 (cut-off 0.50)", f"{te['정확도']:.2f}", "전체 중 맞힌 비율")
-        st.write("")
-        sm = D["summary"].drop(columns=["key"]).copy()
-        sm["검증용 예상 절감액"] = conv(sm["검증용 예상 절감액"])
-        table(sm.rename(columns={"검증용 예상 절감액": f"검증용 예상 절감액({U})"}), {"검증용 AUC": "{:.4f}", f"검증용 예상 절감액({U})": money_fmt()})
-        st.success(f"**선택 이유** · {D['why']}")
-        st.caption("선택 기준: 검증용 예상 절감액이 가장 큰 모형. 다만 로지스틱 회귀와의 차이가 5% 미만이면, 고객별 사유를 설명할 수 있는 로지스틱 회귀를 고릅니다. 평가용 데이터는 선택에 쓰지 않습니다.")
+        t_final, t_lg, t_tree, t_mlp = st.tabs(["최종 비교", "로지스틱 회귀 직접 조정", "의사결정나무 직접 조정", "신경망 직접 조정"])
 
-        with st.expander("모형 설정 근거 보기 (설정별 검증용 성능)"):
-            tr = T["tried"]
-            tree = tr[tr["key"] == "tree"].copy()
-            tree["깊이"] = tree["_params"].map(lambda p: p["깊이"])
-            tree["잎 최소 고객"] = tree["_params"].map(lambda p: f"잎 최소 {p['잎 최소 고객']}명")
-            long = tree.melt(id_vars=["깊이", "잎 최소 고객"], value_vars=["학습용 AUC", "검증용 AUC"], var_name="데이터", value_name="AUC")
-            sel_leaf = f"잎 최소 {best['tree']['_params']['잎 최소 고객']}명"
-            ch = alt.Chart(long[long["잎 최소 고객"] == sel_leaf]).mark_line(point=alt.OverlayMarkDef(size=70), strokeWidth=2).encode(
-                x=alt.X("깊이:O", title="나무 깊이", axis=alt.Axis(labelAngle=0)), y=alt.Y("AUC:Q", scale=alt.Scale(zero=False), title="AUC"),
-                color=alt.Color("데이터:N", scale=alt.Scale(domain=["검증용 AUC", "학습용 AUC"], range=[BLUE, GRAY]), legend=alt.Legend(orient="top", title=None)),
-                tooltip=["깊이:O", "데이터:N", alt.Tooltip("AUC:Q", format=".4f")]).properties(height=280, title=f"의사결정나무 깊이별 AUC ({sel_leaf})")
+        with t_final:
+            st.markdown("#### 최종 모형")
+            k = st.columns([1.3, 1, 1, 1])
+            card(k[0], "선택한 모형", core.MODEL_NAMES[D["chosen"]].split("(")[0], best[D["chosen"]]["설정"])
+            te = D["perf"][(D["perf"]["모형"] == core.MODEL_NAMES[D["chosen"]]) & (D["perf"]["데이터"] == "평가용(Test)")].iloc[0]
+            card(k[1], "평가용 AUC", f"{te['AUC']:.4f}", "1에 가까울수록 좋음")
+            card(k[2], "평가용 민감도 (cut-off 0.50)", f"{te['민감도(재현율)']:.2f}", "연체 고객 중 찾아낸 비율")
+            card(k[3], "평가용 정확도 (cut-off 0.50)", f"{te['정확도']:.2f}", "전체 중 맞힌 비율")
+            st.write("")
+            sm = D["summary"].drop(columns=["key"]).copy()
+            sm["검증용 예상 절감액"] = conv(sm["검증용 예상 절감액"])
+            table(sm.rename(columns={"검증용 예상 절감액": f"검증용 예상 절감액({U})"}), {"검증용 AUC": "{:.4f}", f"검증용 예상 절감액({U})": money_fmt()})
+            st.success(f"**선택 이유** · {D['why']}")
+            st.caption("선택 기준: 검증용 예상 절감액이 가장 큰 모형. 다만 로지스틱 회귀와의 차이가 5% 미만이면, 고객별 사유를 설명할 수 있는 로지스틱 회귀를 고릅니다. 평가용 데이터는 선택에 쓰지 않습니다.")
+
+            with st.expander("모형 설정 근거 보기 (설정별 검증용 성능)"):
+                tr = T["tried"]
+                tree = tr[tr["key"] == "tree"].copy()
+                tree["깊이"] = tree["_params"].map(lambda p: p["깊이"])
+                tree["잎 최소 고객"] = tree["_params"].map(lambda p: f"잎 최소 {p['잎 최소 고객']}명")
+                long = tree.melt(id_vars=["깊이", "잎 최소 고객"], value_vars=["학습용 AUC", "검증용 AUC"], var_name="데이터", value_name="AUC")
+                sel_leaf = f"잎 최소 {best['tree']['_params']['잎 최소 고객']}명"
+                ch = alt.Chart(long[long["잎 최소 고객"] == sel_leaf]).mark_line(point=alt.OverlayMarkDef(size=70), strokeWidth=2).encode(
+                    x=alt.X("깊이:O", title="나무 깊이", axis=alt.Axis(labelAngle=0)), y=alt.Y("AUC:Q", scale=alt.Scale(zero=False), title="AUC"),
+                    color=alt.Color("데이터:N", scale=alt.Scale(domain=["검증용 AUC", "학습용 AUC"], range=[BLUE, GRAY]), legend=alt.Legend(orient="top", title=None)),
+                    tooltip=["깊이:O", "데이터:N", alt.Tooltip("AUC:Q", format=".4f")]).properties(height=280, title=f"의사결정나무 깊이별 AUC ({sel_leaf})")
+                st.altair_chart(ch, width="stretch")
+                st.write(f"의사결정나무는 **{best['tree']['설정']}** 을 골랐습니다. 깊이를 늘리면 학습용 AUC는 계속 오르지만 검증용 AUC는 더 오르지 않고, 둘의 차이(과적합)만 커집니다. "
+                         "그래서 검증용 AUC가 최고값에서 0.005 이내인 설정 중 가장 얕은 나무를 고릅니다. 얕을수록 담당자가 규칙을 읽기 쉽습니다.")
+                table(tr.drop(columns=["key", "_params"]), {"학습용 AUC": "{:.4f}", "검증용 AUC": "{:.4f}", "차이(학습−검증)": "{:.4f}"}, height=320)
+
+            st.divider()
+            st.markdown("#### 학습용과 평가용 성과 (cut-off 0.50)")
+            table(D["perf"], {c: "{:.2f}" for c in ["정확도", "정밀도", "민감도(재현율)", "특이도", "F1"]} | {"AUC": "{:.4f}"})
+            gap = D["perf"].pivot(index="모형", columns="데이터", values="AUC")
+            st.caption(f"학습용과 평가용의 AUC 차이는 최대 {(gap['학습용(Train)'] - gap['평가용(Test)']).max():.4f}입니다. 차이가 작을수록 새 고객에게도 비슷하게 통합니다. "
+                       "민감도는 재현율과 같은 말로, 실제 연체 고객 중 찾아낸 비율입니다.")
+
+            st.markdown("#### 최종 모형: 학습용·검증용·평가용 한눈에 비교")
+            ft = core.final_table(T, D)
+            mets = ["정확도", "정밀도", "재현율(민감도)", "F1", "AUC"]
+            cols = st.columns(ft["cut-off"].nunique())
+            for col, cname in zip(cols, ft["cut-off"].unique()):
+                long = ft[ft["cut-off"] == cname].melt(id_vars=["데이터"], value_vars=mets, var_name="지표", value_name="값")
+                long["표시"] = long["값"].map(lambda v: f"{v:.2f}")
+                enc = dict(x=alt.X("지표:N", sort=mets, title=None, axis=alt.Axis(labelAngle=0)),
+                           xOffset=alt.XOffset("데이터:N", sort=["학습용(Train)", "검증용(Valid)", "평가용(Test)"]),
+                           y=alt.Y("값:Q", title="지표 값(0~1)", scale=alt.Scale(domain=[0, 1.08])))
+                bars = alt.Chart(long).mark_bar(cornerRadiusTopLeft=3, cornerRadiusTopRight=3).encode(
+                    **enc, color=alt.Color("데이터:N", scale=alt.Scale(domain=["학습용(Train)", "검증용(Valid)", "평가용(Test)"], range=[GRAY, BLUE, ORANGE]), legend=alt.Legend(orient="top", title=None)),
+                    tooltip=["데이터:N", "지표:N", alt.Tooltip("값:Q", format=".2f")])
+                txt = alt.Chart(long).mark_text(dy=-6, fontSize=10, color="#191919").encode(**enc, text="표시:N")
+                col.markdown(f"**cut-off {cname}**")
+                col.altair_chart((bars + txt).properties(height=270), width="stretch")
+            table(ft, {c: "{:.2f}" for c in ["정확도", "정밀도", "재현율(민감도)", "특이도", "F1"]} | {"AUC": "{:.4f}"} | {c: "{:,}" for c in ["고객 수", "TP", "FN", "FP", "TN"]})
+            st.caption(f"세 데이터의 값이 비슷하면 과적합이 크지 않다는 뜻입니다. 보고하는 최종 성과는 평가용 값입니다. cut-off {D['cut']:.2f}는 검증용에서 비용이 가장 낮은 값으로, "
+                       "F1이나 정확도가 가장 높은 지점과 다릅니다. 놓친 연체가 헛된 연락보다 훨씬 비싸기 때문입니다. 자세한 비교는 5단계에 있습니다.")
+
+            a, b = st.columns(2)
+            with a:
+                st.markdown("#### ROC 곡선 (평가용)")
+                st.altair_chart(roc_chart({core.MODEL_NAMES[k_]: (T["y_te"], T["proba"][k_]["te"]) for k_ in ["logit", "tree", "mlp"]}, height=360), width="stretch")
+                st.caption("왼쪽 위로 볼록할수록 좋은 모형입니다. 점선은 무작위로 고를 때입니다.")
+            with b:
+                st.markdown("#### 혼동행렬 (평가용, 최종 모형)")
+                cut = st.slider("cut-off (이 확률 이상이면 연체로 예측)", 0.01, 0.90, 0.50, 0.01)
+                m = core.metrics_at(T["y_te"], D["p_te"], cut)
+                st.altair_chart(cm_chart(m, len(T["y_te"])), width="stretch")
+                metric_row(m)
+                st.caption("**FN**(연체할 고객을 놓침)이 가장 비싼 실수이고, **FP**(정상 고객에게 헛된 연락)는 싼 실수입니다. cut-off를 낮추면 FN이 줄고 FP가 늘어납니다.")
+
+            st.divider()
+            st.markdown("#### 무엇을 보고 판단하나요 (로지스틱 회귀 계수)")
+            lg = best["logit"]["_est"]
+            cf = pd.DataFrame({"변수": [core.kor(f) for f in T["columns"]], "계수": lg.coef_[0]})
+            cf["방향"] = np.where(cf["계수"] >= 0, "연체 확률을 올림", "연체 확률을 내림")
+            ch = alt.Chart(cf).mark_bar(cornerRadiusEnd=4).encode(
+                y=alt.Y("변수:N", sort=alt.EncodingSortField("계수", order="descending"), title=None, axis=alt.Axis(labelLimit=260, labelOverlap=False)),
+                x=alt.X("계수:Q", title="표준화 계수 (클수록 영향이 큼)"),
+                color=alt.Color("방향:N", scale=alt.Scale(domain=["연체 확률을 올림", "연체 확률을 내림"], range=[ORANGE, BLUE]), legend=alt.Legend(orient="top", title=None)),
+                tooltip=["변수:N", alt.Tooltip("계수:Q", format=".2f")]).properties(height=30 * len(cf))
             st.altair_chart(ch, width="stretch")
-            st.write(f"의사결정나무는 **{best['tree']['설정']}** 을 골랐습니다. 깊이를 늘리면 학습용 AUC는 계속 오르지만 검증용 AUC는 더 오르지 않고, 둘의 차이(과적합)만 커집니다. "
-                     "그래서 검증용 AUC가 최고값에서 0.005 이내인 설정 중 가장 얕은 나무를 고릅니다. 얕을수록 담당자가 규칙을 읽기 쉽습니다.")
-            table(tr.drop(columns=["key", "_params"]), {"학습용 AUC": "{:.4f}", "검증용 AUC": "{:.4f}", "차이(학습−검증)": "{:.4f}"}, height=320)
+            st.caption("계수는 다른 변수가 같을 때의 영향입니다. 관련이 있다는 뜻이지 원인이라는 뜻은 아닙니다. 이 계수로 6단계 명단의 고객별 사유를 만듭니다.")
 
-        st.divider()
-        st.markdown("#### 학습용과 평가용 성과 (cut-off 0.50)")
-        table(D["perf"], {c: "{:.2f}" for c in ["정확도", "정밀도", "민감도(재현율)", "특이도", "F1"]} | {"AUC": "{:.4f}"})
-        gap = D["perf"].pivot(index="모형", columns="데이터", values="AUC")
-        st.caption(f"학습용과 평가용의 AUC 차이는 최대 {(gap['학습용(Train)'] - gap['평가용(Test)']).max():.4f}입니다. 차이가 작을수록 새 고객에게도 비슷하게 통합니다. "
-                   "민감도는 재현율과 같은 말로, 실제 연체 고객 중 찾아낸 비율입니다.")
+        # ── 모형별 직접 조정 탭: 설정과 cut-off를 바꿔 가며 검증용 성과를 바로 확인 ──
+        def tune_tab(key: str):
+            auto = best[key]
+            name = core.MODEL_NAMES[key].split("(")[0]
+            st.markdown(f"#### {name}: 설정과 cut-off를 바꾸면 성과가 어떻게 달라지나요")
+            st.caption("**검증용 데이터**로만 계산합니다. 평가용은 최종 확인 전까지 열지 않습니다. 여기서 바꿔 본 설정은 연습용이며, 5~6단계에는 '최종 비교' 탭의 선택 결과가 쓰입니다.")
+            left, right = st.columns([1, 2.6])
+            with left:
+                st.markdown("**설정**")
+                if key == "logit":
+                    grid_c = [0.001, 0.01, 0.1, 1, 10, 100]
+                    c_ = st.select_slider("C (규제를 푸는 정도)", grid_c, value=auto["_params"]["C"], key="tu_C", help="작을수록 계수를 강하게 눌러 단순한 모형이 됩니다.")
+                    params = {"C": c_}
+                elif key == "tree":
+                    d_ = st.slider("나무 깊이", 2, 12, int(auto["_params"]["깊이"]), 1, key="tu_depth", help="깊을수록 규칙이 세밀해지지만 과적합이 커집니다.")
+                    l_ = st.select_slider("잎 최소 고객 수", [20, 50, 100, 200, 500], value=int(auto["_params"]["잎 최소 고객"]), key="tu_leaf", help="규칙 하나에 들어가야 하는 최소 고객 수. 클수록 단순합니다.")
+                    params = {"깊이": d_, "잎 최소 고객": l_}
+                else:
+                    hs = {"8": (8,), "16": (16,), "32": (32,), "32 → 16": (32, 16), "64 → 32": (64, 32)}     # 은닉층의 뉴런 수(층이 2개면 화살표)
+                    auto_h = next(k_ for k_, v_ in hs.items() if v_ == tuple(auto["_params"]["은닉층"]))
+                    h_ = hs[st.select_slider("은닉층 크기", list(hs), value=auto_h, key="tu_hidden", help="숫자가 크고 층이 많을수록 복잡한 모형입니다.")]
+                    a_ = st.select_slider("alpha (규제 강도)", [0.0001, 0.01, 1], value=auto["_params"]["alpha"], key="tu_alpha", help="클수록 단순한 모형이 됩니다.")
+                    params = {"은닉층": h_, "alpha": a_}
+                cut = st.slider("cut-off", 0.01, 0.90, 0.50, 0.01, key=f"tu_cut_{key}", help="이 확률 이상이면 연체로 예측합니다.")
+                same = all(params[k_] == (tuple(v_) if isinstance(v_, (list, tuple)) else v_) for k_, v_ in auto["_params"].items())
+                st.markdown(f"<div class='card'><div class='sub'>자동으로 고른 설정</div><div style='font-weight:600'>{auto['설정']}</div>"
+                            f"<div class='sub'>{'지금 같은 설정입니다' if same else '지금은 다른 설정을 보고 있습니다'}</div></div>", unsafe_allow_html=True)
+            with st.spinner("이 설정으로 학습하는 중입니다..."):
+                r = custom_cached(st.session_state["train_bytes"], st.session_state["train_name"], st.session_state["target"], *setup_args(), key, tuple(sorted(params.items())))
+            auc_tr, auc_va = roc_auc_score(T["y_tr"], r["p_tr"]), roc_auc_score(T["y_va"], r["p_va"])
+            m = core.metrics_at(T["y_va"], r["p_va"], cut)
+            with right:
+                k = st.columns(4)
+                card(k[0], "검증용 AUC", f"{auc_va:.4f}", f"자동 선택 설정 {auto['검증용 AUC']:.4f} 대비 {auc_va - auto['검증용 AUC']:+.4f}")
+                card(k[1], "학습용 AUC", f"{auc_tr:.4f}", "학습에 쓴 데이터에서의 성능")
+                card(k[2], "차이(학습 − 검증)", f"{auc_tr - auc_va:.4f}", "클수록 과적합")
+                if key == "tree":
+                    card(k[3], "규칙(잎) 수", f"{r['est'].get_n_leaves():,}개", "적을수록 읽기 쉬움")
+                else:
+                    card(k[3], "연체로 예측한 고객", f"{m['TP'] + m['FP']:,}명", f"검증용 {len(T['y_va']):,}명 중")
+                st.write("")
+                metric_row(m)
+                g1, g2 = st.columns([1.15, 1])
+                with g1:
+                    curves = {"지금 설정": (T["y_va"], r["p_va"])}
+                    if not same:
+                        curves["자동으로 고른 설정"] = (T["y_va"], T["proba"][key]["va"])
+                    st.altair_chart(roc_chart(curves, point=(1 - m["특이도"], m["민감도(재현율)"]), height=340, short=True), width="stretch")
+                with g2:
+                    st.altair_chart(cm_chart(m, len(T["y_va"]), 250, compact=True), width="stretch")
+                    st.caption(f"cut-off {cut:.2f}에서 연체 고객 {m['TP'] + m['FN']:,}명 중 {m['TP']:,}명을 찾고 {m['FN']:,}명을 놓칩니다.")
+            st.info("**읽는 법** · 검은 점이 지금 cut-off의 위치입니다. cut-off를 낮추면 점이 오른쪽 위로 움직여 연체 고객을 더 찾지만 헛된 연락도 늘어납니다. "
+                    "AUC는 cut-off와 관계없이 곡선 전체로 계산하므로 cut-off를 바꿔도 변하지 않고, 설정을 바꿀 때만 달라집니다.")
 
-        st.markdown("#### 최종 모형: 학습용·검증용·평가용 한눈에 비교")
-        ft = core.final_table(T, D)
-        mets = ["정확도", "정밀도", "재현율(민감도)", "F1", "AUC"]
-        cols = st.columns(ft["cut-off"].nunique())
-        for col, cname in zip(cols, ft["cut-off"].unique()):
-            long = ft[ft["cut-off"] == cname].melt(id_vars=["데이터"], value_vars=mets, var_name="지표", value_name="값")
-            long["표시"] = long["값"].map(lambda v: f"{v:.2f}")
-            enc = dict(x=alt.X("지표:N", sort=mets, title=None, axis=alt.Axis(labelAngle=0)),
-                       xOffset=alt.XOffset("데이터:N", sort=["학습용(Train)", "검증용(Valid)", "평가용(Test)"]),
-                       y=alt.Y("값:Q", title="지표 값(0~1)", scale=alt.Scale(domain=[0, 1.08])))
-            bars = alt.Chart(long).mark_bar(cornerRadiusTopLeft=3, cornerRadiusTopRight=3).encode(
-                **enc, color=alt.Color("데이터:N", scale=alt.Scale(domain=["학습용(Train)", "검증용(Valid)", "평가용(Test)"], range=[GRAY, BLUE, ORANGE]), legend=alt.Legend(orient="top", title=None)),
-                tooltip=["데이터:N", "지표:N", alt.Tooltip("값:Q", format=".2f")])
-            txt = alt.Chart(long).mark_text(dy=-6, fontSize=10, color="#191919").encode(**enc, text="표시:N")
-            col.markdown(f"**cut-off {cname}**")
-            col.altair_chart((bars + txt).properties(height=270), width="stretch")
-        table(ft, {c: "{:.2f}" for c in ["정확도", "정밀도", "재현율(민감도)", "특이도", "F1"]} | {"AUC": "{:.4f}"} | {c: "{:,}" for c in ["고객 수", "TP", "FN", "FP", "TN"]})
-        st.caption(f"세 데이터의 값이 비슷하면 과적합이 크지 않다는 뜻입니다. 보고하는 최종 성과는 평가용 값입니다. cut-off {D['cut']:.2f}는 검증용에서 비용이 가장 낮은 값으로, "
-                   "F1이나 정확도가 가장 높은 지점과 다릅니다. 놓친 연체가 헛된 연락보다 훨씬 비싸기 때문입니다. 자세한 비교는 5단계에 있습니다.")
-
-        a, b = st.columns(2)
-        with a:
-            st.markdown("#### ROC 곡선 (평가용)")
-            rows = []
-            for key in best:
-                fpr, tpr, _ = roc_curve(T["y_te"], T["proba"][key]["te"])
-                idx = np.unique(np.linspace(0, len(fpr) - 1, 200).astype(int))
-                rows.append(pd.DataFrame({"fpr": fpr[idx], "tpr": tpr[idx], "모형": core.MODEL_NAMES[key]}))
-            roc = pd.concat(rows)
-            names = [core.MODEL_NAMES[k_] for k_ in ["logit", "tree", "mlp"]]
-            line = alt.Chart(roc).mark_line(strokeWidth=2).encode(
-                x=alt.X("fpr:Q", title="1 − 특이도 (정상 고객을 연체로 잘못 본 비율)"), y=alt.Y("tpr:Q", title="민감도 (연체 고객을 찾아낸 비율)"),
-                color=alt.Color("모형:N", scale=alt.Scale(domain=names, range=[BLUE, ORANGE, AQUA]), legend=alt.Legend(orient="bottom", title=None)),
-                tooltip=["모형:N", alt.Tooltip("fpr:Q", format=".2f", title="1 − 특이도"), alt.Tooltip("tpr:Q", format=".2f", title="민감도")])
-            diag = alt.Chart(pd.DataFrame({"x": [0, 1], "y": [0, 1]})).mark_line(strokeDash=[5, 4], color=RULE).encode(x="x:Q", y="y:Q")
-            st.altair_chart((diag + line).properties(height=360), width="stretch")
-            st.caption("왼쪽 위로 볼록할수록 좋은 모형입니다. 점선은 무작위로 고를 때입니다.")
-        with b:
-            st.markdown("#### 혼동행렬 (평가용, 최종 모형)")
-            cut = st.slider("cut-off (이 확률 이상이면 연체로 예측)", 0.01, 0.90, 0.50, 0.01)
-            m = core.metrics_at(T["y_te"], D["p_te"], cut)
-            n = len(T["y_te"])
-            cm = pd.DataFrame([
-                {"실제": "실제: 정상 납부", "예측": "예측: 정상", "칸": "TN", "n": m["TN"]}, {"실제": "실제: 정상 납부", "예측": "예측: 연체", "칸": "FP", "n": m["FP"]},
-                {"실제": "실제: 연체 발생", "예측": "예측: 정상", "칸": "FN", "n": m["FN"]}, {"실제": "실제: 연체 발생", "예측": "예측: 연체", "칸": "TP", "n": m["TP"]}])
-            cm["글"] = cm.apply(lambda r: f"{r['칸']}  {r['n']:,}명 ({r['n'] / n:.2%})", axis=1)
-            basech = alt.Chart(cm).encode(x=alt.X("예측:N", title=None, sort=["예측: 정상", "예측: 연체"], axis=alt.Axis(labelAngle=0, orient="top")), y=alt.Y("실제:N", title=None, sort=["실제: 정상 납부", "실제: 연체 발생"]))
-            heat = basech.mark_rect(stroke="white", strokeWidth=2).encode(color=alt.Color("n:Q", scale=alt.Scale(range=["#eef7fe", "#8cc6f2"]), legend=None), tooltip=["칸:N", alt.Tooltip("n:Q", format=",", title="고객 수")])
-            txt = basech.mark_text(fontSize=14).encode(text="글:N", color=alt.value("#16324a"))
-            st.altair_chart((heat + txt).properties(height=230), width="stretch")
-            mm = st.columns(5)
-            for col, name in zip(mm, ["민감도(재현율)", "특이도", "정확도", "정밀도", "F1"]):
-                col.markdown(f"<div class='sub'>{name.replace('(재현율)', '')}</div><div class='big'>{m[name]:.2f}</div>", unsafe_allow_html=True)
-            st.caption("**FN**(연체할 고객을 놓침)이 가장 비싼 실수이고, **FP**(정상 고객에게 헛된 연락)는 싼 실수입니다. cut-off를 낮추면 FN이 줄고 FP가 늘어납니다.")
-
-        st.divider()
-        st.markdown("#### 무엇을 보고 판단하나요 (로지스틱 회귀 계수)")
-        lg = best["logit"]["_est"]
-        cf = pd.DataFrame({"변수": [core.kor(f) for f in core.FEATURES], "계수": lg.coef_[0]})
-        cf["방향"] = np.where(cf["계수"] >= 0, "연체 확률을 올림", "연체 확률을 내림")
-        ch = alt.Chart(cf).mark_bar(cornerRadiusEnd=4).encode(
-            y=alt.Y("변수:N", sort=alt.EncodingSortField("계수", order="descending"), title=None, axis=alt.Axis(labelLimit=260, labelOverlap=False)),
-            x=alt.X("계수:Q", title="표준화 계수 (클수록 영향이 큼)"),
-            color=alt.Color("방향:N", scale=alt.Scale(domain=["연체 확률을 올림", "연체 확률을 내림"], range=[ORANGE, BLUE]), legend=alt.Legend(orient="top", title=None)),
-            tooltip=["변수:N", alt.Tooltip("계수:Q", format=".2f")]).properties(height=30 * len(cf))
-        st.altair_chart(ch, width="stretch")
-        st.caption("계수는 다른 변수가 같을 때의 영향입니다. 관련이 있다는 뜻이지 원인이라는 뜻은 아닙니다. 이 계수로 6단계 명단의 고객별 사유를 만듭니다.")
+        with t_lg:
+            tune_tab("logit")
+        with t_tree:
+            tune_tab("tree")
+        with t_mlp:
+            tune_tab("mlp")
 
 
-# ══════════════════════════════════════════════════════════════
-# 5. cut-off·전략 비교
-# ══════════════════════════════════════════════════════════════
 elif page == PAGES[4]:
-    header("5단계", "cut-off와 전략 비교", "정확도가 아니라 돈으로 기준을 정하고, 현재 방식과 예상 절감액을 비교합니다.")
+    header("5단계", "cut-off와 전략 비교", "정확도가 아니라 돈으로 기준을 정하고, 현재 방식과 예상 절감액을 비교합니다.", "비용으로 정하는 기준")
     T = get_model()
     if T:
         C = cost_dict()
@@ -715,7 +1270,7 @@ elif page == PAGES[4]:
 # 6. 이번 달 관리 명단
 # ══════════════════════════════════════════════════════════════
 elif page == PAGES[5]:
-    header("6단계", "이번 달 관리 명단", "이번 달 고객 파일을 올리면 누구에게 문자를 보내고 누구에게 담당자가 개별 안내할지 정해 드립니다. 정답 열은 없어도 됩니다.")
+    header("6단계", "이번 달 관리 명단", "이번 달 고객 파일을 올리면 누구에게 문자를 보내고 누구에게 담당자가 개별 안내할지 정해 드립니다. 정답 열은 없어도 됩니다.", "명단 · 사유 · 기대 절감액")
     T = get_model()
     if T:
         C = cost_dict()
@@ -768,7 +1323,7 @@ elif page == PAGES[5]:
             "연락 단계": np.where(call, "개별 안내", np.where(sms, "문자", "연락 없음")),
             "연체 확률": p, f"최근 청구액({U})": conv(e), "손익분기 확률": be, f"개별 안내 기대 절감액({U})": conv(gain),
             "비고": np.where(S["_filled"].to_numpy() > 0, "채운 값 있음", ""),
-            "주요 사유": core.reasons(R["scaler"], R["best"]["logit"]["_est"], S), "_gain": gain})
+            "주요 사유": core.reasons(R, S), "_gain": gain})
         lst = lst.sort_values(["_gain"], ascending=False).drop(columns="_gain")
         lst.insert(0, "순위", range(1, len(lst) + 1))
         st.markdown("#### 관리 명단")
@@ -797,7 +1352,7 @@ elif page == PAGES[5]:
         st.divider()
         st.markdown("#### 분포 변화 점검")
         st.write("이번 달 고객의 분포가 학습 때와 얼마나 달라졌는지 PSI로 봅니다. 많이 달라졌다면 모형이 배운 것과 다른 고객이므로 다시 학습해야 합니다.")
-        psi = core.psi_table(T["F_tr"], S)
+        psi = core.psi_table(T["F_tr"], S, [f for f in T["features"] if f not in core.NOMINAL])   # 모형에 넣은 변수 중 숫자형만 점검
         worst = psi.iloc[0]
         verdict = "안정" if worst["PSI"] < 0.10 else "주의" if worst["PSI"] < 0.25 else "재학습 권장"
         (st.success if verdict == "안정" else st.warning if verdict == "주의" else st.error)(
@@ -818,7 +1373,7 @@ elif page == PAGES[5]:
 # 7. 가정·한계·출처
 # ══════════════════════════════════════════════════════════════
 else:
-    header("참고", "가정, 한계, 출처", "이 도구의 결과를 읽을 때 알아야 할 내용입니다.")
+    header("7단계", "가정, 한계, 출처", "이 도구의 결과를 읽을 때 알아야 할 내용입니다.", "결과를 읽기 전에")
     a, b = st.columns(2)
     with a:
         st.markdown("#### 이 도구가 하는 일")
@@ -836,7 +1391,7 @@ else:
                  "- **모형**: 설명할 수 있는 로지스틱 회귀를 우선합니다. 예시 데이터의 평가용에서 다른 모형보다 AUC가 0.01~0.02 낮고 예상 절감액이 약 2% 작았습니다.\n"
                  "- **변수**: 소득, 다른 금융사 대출(다중채무), 신용점수가 데이터에 없습니다.\n"
                  "- **인과**: 연체할 가능성이 높은 고객을 찾을 뿐, 연락하면 실제로 연체가 줄어드는지는 실험으로 확인해야 합니다.\n"
-                 "- **공정성**: 성별·결혼·학력·나이를 제외했지만, 도입 전 집단별 결과 점검이 필요합니다.")
+                 "- **공정성**: 추천 변수에서는 성별·결혼·학력·나이를 제외했습니다. 3단계에서 직접 넣어 볼 수는 있지만 비교용이며, 도입 전 집단별 결과 점검이 필요합니다.")
     with b:
         st.markdown("#### 비용·효과 가정의 근거")
         table(pd.DataFrame([

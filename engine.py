@@ -1,5 +1,5 @@
 """
-연체 예방 우선관리 - 분석 엔진 (core.py)
+연체 예방 우선관리 - 분석 엔진 (engine.py)
 
 웹앱(app.py)이 쓰는 분석 함수 모음. 분석 검증 노트북(연체예방_분석검증.ipynb)에서
 단계별로 의논해 정한 내용을 그대로 함수로 옮겼다. 노트북과 앱의 수치가 같아야 하므로
@@ -8,6 +8,9 @@
 [분석 흐름]
  1 문제·목표 정의 → 2 데이터 이해 → 3 분할(6:2:2, 층화 추출) → 4 학습용 탐색·변수 선정(14개)
  → 5 전처리(학습용에서만 값 학습) → 6 학습·검증·튜닝 → 7 평가용 성과 평가 → 8 전략
+
+[웹앱에서 사용자가 바꿀 수 있는 것] 분할 비율과 입력 변수. 기본값은 노트북에서 정한 값(6:2:2, 14개)이라
+ 기본값으로 실행하면 노트북과 같은 숫자가 나온다. 바꾸면 같은 절차로 처음부터 다시 계산한다.
 
 [정답] 1 = 다음 달 연체(결제 불이행) 발생, 0 = 정상 납부
 """
@@ -36,6 +39,15 @@ ID_LIKE = ["ID", "id", "고객번호"]
 FEATURES = ["LIMIT_BAL", "PAY_0", "PAY_2", "MAX_DELAY", "RECENT_WORSE", "BILL_AMT1", "UTIL",
             "OVER_LIMIT_N", "BILL_TREND", "PAY_AMT1", "PAY_RATIO", "PAY_RATIO6", "NOPAY_N", "INACTIVE"]
 
+# 사용자가 넣고 뺄 수 있는 후보: 원본 23개 + 파생 9개 = 32개 (FEATURES 14개가 추천 기본값)
+DEMOG = ["SEX", "EDUCATION", "MARRIAGE", "AGE"]                 # 인구통계 변수(추천에서 제외한 변수)
+NOMINAL = ["SEX", "EDUCATION", "MARRIAGE"]                      # 순서가 없는 코드 → 넣을 때는 원-핫 인코딩
+DERIVED = ["MAX_DELAY", "RECENT_WORSE", "UTIL", "OVER_LIMIT_N", "BILL_TREND", "PAY_RATIO", "PAY_RATIO6", "NOPAY_N", "INACTIVE"]
+ORIGINAL = ["LIMIT_BAL"] + DEMOG + PAY + BILL + PAID            # 원본 설명 변수 23개
+CANDIDATES = ORIGINAL + DERIVED
+VALUE_NAMES = {"SEX": {1: "남", 2: "여"}, "EDUCATION": {1: "대학원", 2: "대학", 3: "고교", 4: "기타"},
+               "MARRIAGE": {1: "기혼", 2: "미혼", 3: "기타"}}
+
 KOR = {
     "LIMIT_BAL": "신용한도", "PAY_0": "최근 달 연체 개월", "PAY_2": "1개월 전 연체 개월",
     "MAX_DELAY": "최근 6개월 최장 연체 개월", "RECENT_WORSE": "상환상태 악화폭(최근 달−2개월 전)",
@@ -44,6 +56,9 @@ KOR = {
     "PAY_AMT1": "최근 상환액", "PAY_RATIO": "최근 상환 비율", "PAY_RATIO6": "6개월 누적 상환 비율",
     "NOPAY_N": "무상환 달 수", "INACTIVE": "6개월 미사용 여부",
     "SEX": "성별", "EDUCATION": "학력", "MARRIAGE": "결혼 여부", "AGE": "나이",
+    **{f"PAY_{i}": f"{i - 1}개월 전 연체 개월" for i in range(3, 7)},
+    **{f"BILL_AMT{i}": f"{i - 1}개월 전 청구액" for i in range(2, 7)},
+    **{f"PAY_AMT{i}": f"{i - 1}개월 전 상환액" for i in range(2, 7)},
 }
 # 명단의 '주요 사유'에 쓰는 짧은 이름
 KOR_SHORT = {"MAX_DELAY": "최장 연체 개월", "RECENT_WORSE": "상환상태 악화폭", "UTIL": "한도 사용률", "BILL_TREND": "청구액 증가폭"}
@@ -51,6 +66,9 @@ MODEL_NAMES = {"logit": "로지스틱 회귀(기준 모형)", "tree": "의사결
 
 
 def kor(c: str) -> str:
+    if "=" in c:                                   # 원-핫 인코딩으로 생긴 열. 예: EDUCATION=2 → 학력: 대학
+        f, v = c.split("=")
+        return f"{KOR.get(f, f)}: {VALUE_NAMES.get(f, {}).get(int(float(v)), v)}"
     return KOR.get(c, c)
 
 
@@ -98,8 +116,12 @@ def clean_rows(df: pd.DataFrame, target: str | None) -> tuple[pd.DataFrame, pd.D
     - 핵심 열(상환상태 6개 + 청구액 6개) 중 절반 이상이 비어 있으면 '정보 부족'으로 따로 분리
       (추측으로 채운 값으로 연락 순서를 정하면 안 되기 때문)"""
     log, out = [], df.copy()
-    for c in RAW_NEED:
+    for c in RAW_NEED + [d for d in DEMOG if d in out.columns]:
         out[c] = pd.to_numeric(out[c], errors="coerce")
+    if "EDUCATION" in out.columns:                 # 설명서에 없는 값 0·5·6은 '기타(4)'로 묶음(노트북 2-4)
+        out["EDUCATION"] = out["EDUCATION"].replace({0: 4, 5: 4, 6: 4})
+    if "MARRIAGE" in out.columns:                  # 설명서에 없는 값 0은 '기타(3)'로 묶음
+        out["MARRIAGE"] = out["MARRIAGE"].replace({0: 3})
     if target is not None:
         n0 = len(out)
         out = out[pd.to_numeric(out[target], errors="coerce").isin([0, 1])].copy()
@@ -116,12 +138,14 @@ def clean_rows(df: pd.DataFrame, target: str | None) -> tuple[pd.DataFrame, pd.D
 
 
 # ══════════════════════════════════════════════════════════════
-# 3. 분할: 층화 추출로 평가용 20%를 먼저 떼고, 남은 80%를 75:25 → 학습 60 / 검증 20 / 평가 20
+# 3. 분할: 층화 추출로 평가용을 먼저 떼고, 남은 데이터를 학습용과 검증용으로 나눔
+#    권장(기본) 비율은 학습 60 / 검증 20 / 평가 20. 웹앱에서 사용자가 바꿀 수 있음
 # ══════════════════════════════════════════════════════════════
-def split_data(df: pd.DataFrame, target: str):
+def split_data(df: pd.DataFrame, target: str, test_size: float = 0.20, valid_size: float = 0.20):
     X, y = df.drop(columns=[target]), df[target]
-    X_tv, X_te, y_tv, y_te = train_test_split(X, y, test_size=0.20, stratify=y, random_state=RANDOM_STATE)
-    X_tr, X_va, y_tr, y_va = train_test_split(X_tv, y_tv, test_size=0.25, stratify=y_tv, random_state=RANDOM_STATE)
+    X_tv, X_te, y_tv, y_te = train_test_split(X, y, test_size=test_size, stratify=y, random_state=RANDOM_STATE)
+    valid_in_rest = round(valid_size / (1 - test_size), 10)          # 기본값이면 0.20 ÷ 0.80 = 0.25
+    X_tr, X_va, y_tr, y_va = train_test_split(X_tv, y_tv, test_size=valid_in_rest, stratify=y_tv, random_state=RANDOM_STATE)
     a, b, c = set(X_tr.index), set(X_va.index), set(X_te.index)
     assert not (a & b) and not (a & c) and not (b & c), "분할 세트끼리 겹치는 행이 있음"
     assert (a | b | c) == set(df.index), "분할 후 합집합이 원래 데이터와 다름"
@@ -139,6 +163,11 @@ def fit_imputer(X_train: pd.DataFrame) -> dict:
     - 상환상태: 최빈값 (순서가 있는 코드라 평균은 뜻이 없음)"""
     fill = {c: float(X_train[c].median()) for c in ["LIMIT_BAL"] + BILL + PAID}
     fill.update({c: float(X_train[c].mode().iloc[0]) for c in PAY})
+    if "AGE" in X_train.columns and X_train["AGE"].notna().any():
+        fill["AGE"] = float(X_train["AGE"].median())
+    for c in NOMINAL:                                                # 순서 없는 코드는 최빈값
+        if c in X_train.columns and X_train[c].notna().any():
+            fill[c] = float(X_train[c].mode().iloc[0])
     return fill
 
 
@@ -168,9 +197,35 @@ def add_features(df: pd.DataFrame) -> pd.DataFrame:
         nopay += ((o[f"PAY_AMT{i}"] == 0) & (o[f"BILL_AMT{i + 1}"] > 0)).astype(int)
     o["NOPAY_N"] = nopay.astype(int)                                # 청구가 있었는데 한 푼도 안 낸 달 수
     o["INACTIVE"] = (o[BILL + PAID] == 0).all(axis=1).astype(int)   # 6개월간 청구·상환 모두 0
-    o["PAY_0_RAW"] = o["PAY_0"]             # 현재 방식(이미 연체 중 고객) 비교용으로 원래 코드 보관
-    o["PAY_0"], o["PAY_2"] = delay["PAY_0"], delay["PAY_2"]
+    for c in PAY:                           # 원래 코드는 _RAW로 보관(현재 방식 비교·인코딩 설명용), 모형에는 연체 개월 수를 씀
+        o[c + "_RAW"] = o[c]
+        o[c] = delay[c]
     return o
+
+
+def design_columns(F_train: pd.DataFrame, features: list[str]) -> tuple[list[str], dict]:
+    """모형에 실제로 들어가는 열 이름. 순서 없는 코드(성별·학력·결혼)는 값별 0/1 열로 펼친다(원-핫 인코딩).
+    값 목록은 학습용에서만 정하고, 첫 값은 기준으로 두어 열을 만들지 않는다."""
+    cols, levels = [], {}
+    for f in features:
+        if f in NOMINAL:
+            levels[f] = sorted(F_train[f].dropna().unique().tolist())
+            cols += [f"{f}={int(v)}" for v in levels[f][1:]]
+        else:
+            cols.append(f)
+    return cols, levels
+
+
+def design(F: pd.DataFrame, features: list[str], levels: dict) -> pd.DataFrame:
+    """선택한 변수를 모형 입력 표로 만든다(학습용·검증용·평가용·이번 달 파일에 같은 규칙 적용)."""
+    out = {}
+    for f in features:
+        if f in NOMINAL:
+            for v in levels[f][1:]:
+                out[f"{f}={int(v)}"] = (F[f] == v).astype(float)
+        else:
+            out[f] = F[f].astype(float)
+    return pd.DataFrame(out, index=F.index)
 
 
 def exposure_of(df: pd.DataFrame) -> np.ndarray:
@@ -193,6 +248,23 @@ def candidate_grid():
                          MLPClassifier(hidden_layer_sizes=h, alpha=alpha, max_iter=500, early_stopping=True,
                                        random_state=RANDOM_STATE)))
     return grid
+
+
+def make_estimator(key: str, params: dict):
+    """사용자가 직접 고른 설정으로 모형 하나를 만든다(4단계 '직접 조정' 탭)."""
+    if key == "logit":
+        return LogisticRegression(C=params["C"], max_iter=5000)
+    if key == "tree":
+        return DecisionTreeClassifier(max_depth=params["깊이"], min_samples_leaf=params["잎 최소 고객"], random_state=RANDOM_STATE)
+    return MLPClassifier(hidden_layer_sizes=tuple(params["은닉층"]), alpha=params["alpha"], max_iter=500,
+                         early_stopping=True, random_state=RANDOM_STATE)
+
+
+def fit_custom(P: dict, key: str, params: dict) -> dict:
+    """직접 고른 설정으로 학습용에서 학습하고 학습용·검증용 확률을 돌려준다. 평가용은 쓰지 않는다."""
+    A_tr, A_va = (P["scaler"].transform(design(P[k], P["features"], P["levels"])) for k in ("F_tr", "F_va"))
+    est = make_estimator(key, params).fit(A_tr, P["y_tr"])
+    return dict(est=est, p_tr=est.predict_proba(A_tr)[:, 1], p_va=est.predict_proba(A_va)[:, 1])
 
 
 def fit_models(A_tr, y_tr, A_va, y_va):
@@ -340,20 +412,24 @@ def best_single_cutoff(y, p, e, c) -> float:
 # ══════════════════════════════════════════════════════════════
 # 8. 고객별 사유(로지스틱 회귀 기여도)와 분포 변화 점검
 # ══════════════════════════════════════════════════════════════
-def reasons(scaler, logit, X: pd.DataFrame, top=3) -> list[str]:
+def reasons(R: dict, F: pd.DataFrame, top=3) -> list[str]:
     """계수 × 표준화 값 = 각 변수가 연체 확률을 평균 고객보다 얼마나 올렸는지. 큰 순서로 3개."""
-    contrib = scaler.transform(X[FEATURES]) * logit.coef_[0]
+    X = design(F, R["features"], R["levels"])
+    cols = list(X.columns)
+    contrib = R["scaler"].transform(X) * R["best"]["logit"]["_est"].coef_[0]
     out = []
-    vals = X[FEATURES].to_numpy()
+    vals = X.to_numpy()
     for i in range(len(X)):
         parts = []
         for j in np.argsort(-contrib[i])[:top]:
             if contrib[i, j] <= 0:
                 continue
             v = vals[i, j]
-            f = FEATURES[j]
+            f = cols[j]
             if f == "INACTIVE":
                 parts.append("6개월간 이용 없음")
+            elif "=" in f:
+                parts.append(kor(f))
             elif f in ("UTIL", "PAY_RATIO", "PAY_RATIO6", "BILL_TREND"):
                 parts.append(f"{KOR_SHORT.get(f, kor(f))} {v:.2f}")
             else:
@@ -375,8 +451,8 @@ def psi(a: pd.Series, b: pd.Series, bins=10) -> float:
     return float(np.sum((pb - pa) * np.log(pb / pa)))
 
 
-def psi_table(X_train: pd.DataFrame, X_new: pd.DataFrame) -> pd.DataFrame:
-    rows = [{"변수": kor(f), "PSI": psi(X_train[f], X_new[f])} for f in FEATURES]
+def psi_table(X_train: pd.DataFrame, X_new: pd.DataFrame, features: list[str] | None = None) -> pd.DataFrame:
+    rows = [{"변수": kor(f), "PSI": psi(X_train[f], X_new[f])} for f in (features or FEATURES)]
     t = pd.DataFrame(rows)
     t["판정"] = np.where(t["PSI"] < 0.10, "안정", np.where(t["PSI"] < 0.25, "주의", "재학습 권장"))
     return t.sort_values("PSI", ascending=False).reset_index(drop=True)
@@ -446,20 +522,33 @@ def watch_segments(F: pd.DataFrame, y: pd.Series) -> pd.DataFrame:
 # 10. 전체 실행: 학습(train_all)과 의사결정(decide)을 나눔
 #     비용 가정을 바꿔도 모형을 다시 학습할 필요가 없기 때문
 # ══════════════════════════════════════════════════════════════
-def prepare(raw: pd.DataFrame, target: str) -> dict:
-    """분할 → 전처리(대체값·표준화 값은 학습용에서만 학습). 모형 학습 전 단계까지."""
+def prepare(raw: pd.DataFrame, target: str, features: list[str] | None = None,
+            test_size: float = 0.20, valid_size: float = 0.20) -> dict:
+    """분할 → 전처리(대체값·표준화 값은 학습용에서만 학습). 모형 학습 전 단계까지.
+    features와 분할 비율을 주지 않으면 노트북에서 정한 값(14개, 6:2:2)을 쓴다."""
+    features = list(features) if features else list(FEATURES)
     df, lack, log = clean_rows(raw, target)
     if len(df) < 500 or df[target].nunique() < 2 or df[target].value_counts().min() < 50:
         raise ValueError("학습하려면 정답이 0과 1로 모두 들어 있는 고객이 500명 이상(연체·정상 각각 50명 이상) 필요합니다.")
-    R_tr, R_va, R_te, y_tr, y_va, y_te = split_data(df, target)        # 원본 열 그대로 분할
+    no_col = [f for f in features if f in DEMOG and f not in df.columns]
+    if no_col:
+        raise ValueError("선택한 변수가 파일에 없습니다: " + ", ".join(kor(f) for f in no_col))
+    if not (0.05 <= test_size <= 0.40 and 0.05 <= valid_size <= 0.40 and 1 - test_size - valid_size >= 0.30):
+        raise ValueError("분할 비율은 검증용·평가용 각각 5~40%, 학습용 30% 이상이어야 합니다.")
+    R_tr, R_va, R_te, y_tr, y_va, y_te = split_data(df, target, test_size, valid_size)   # 원본 열 그대로 분할
+    if min(y.sum() for y in (y_tr, y_va, y_te)) < 10:
+        raise ValueError("나눈 뒤 연체 고객이 10명 미만인 세트가 생깁니다. 검증용·평가용 비율을 늘리거나 더 많은 데이터를 올려 주세요.")
     fill = fit_imputer(R_tr)                                           # 대체값은 학습용에서만
     parts, filled = {}, {}
     for nm, R in [("tr", R_tr), ("va", R_va), ("te", R_te)]:
         X, n = apply_imputer(R, fill)
         parts[nm], filled[nm] = add_features(X), int((n > 0).sum())
     F_tr, F_va, F_te = parts["tr"], parts["va"], parts["te"]
-    scaler = StandardScaler().fit(F_tr[FEATURES])                      # 평균·표준편차도 학습용에서만
+    columns, levels = design_columns(F_tr, features)                   # 원-핫 인코딩의 값 목록도 학습용에서만
+    scaler = StandardScaler().fit(design(F_tr, features, levels))      # 평균·표준편차도 학습용에서만
     return dict(log=log, lack=lack, target=target, n_raw=len(raw), fill=fill, scaler=scaler, filled=filled,
+                features=features, columns=columns, levels=levels, test_size=test_size, valid_size=valid_size,
+                R_tr=R_tr, R_va=R_va, R_te=R_te,                       # 채우기 전 원본(결측 현황 확인용)
                 F_tr=F_tr, F_va=F_va, F_te=F_te, y_tr=y_tr, y_va=y_va, y_te=y_te,
                 e_va=exposure_of(F_va), e_te=exposure_of(F_te))
 
@@ -467,7 +556,7 @@ def prepare(raw: pd.DataFrame, target: str) -> dict:
 def train_all(raw: pd.DataFrame, target: str, prep: dict | None = None) -> dict:
     """전처리 결과 위에서 모형별로 학습하고 검증용 AUC로 설정을 고른다."""
     P = prep if prep is not None else prepare(raw, target)
-    A_tr, A_va, A_te = (P["scaler"].transform(P[k][FEATURES]) for k in ("F_tr", "F_va", "F_te"))
+    A_tr, A_va, A_te = (P["scaler"].transform(design(P[k], P["features"], P["levels"])) for k in ("F_tr", "F_va", "F_te"))
     tried, best = fit_models(A_tr, P["y_tr"], A_va, P["y_va"])
     proba = {k: {nm: r["_est"].predict_proba(A)[:, 1] for nm, A in [("tr", A_tr), ("va", A_va), ("te", A_te)]}
              for k, r in best.items()}
@@ -544,11 +633,54 @@ def expected_saving(p, e, sms, call, c) -> dict:
 def score_new(R: dict, raw_new: pd.DataFrame):
     """이번 달 고객 파일(정답 열 없어도 됨)에 학습된 모형 적용. 전처리는 학습 때 값을 그대로 사용.
     R = {**train_all 결과, **decide 결과}. 반환: (확률을 붙인 표, 정보 부족 고객 표)"""
-    miss = missing_columns(raw_new)
+    miss = missing_columns(raw_new) + [f for f in R["features"] if f in DEMOG and f not in raw_new.columns]
     if miss:
         raise ValueError("파일에 필요한 열이 없습니다: " + ", ".join(miss))
     df, lack, _ = clean_rows(raw_new.drop(columns=[R["target"]], errors="ignore"), None)
     X, n_filled = apply_imputer(df, R["fill"])
     F = add_features(X)
-    p = R["best"][R["chosen"]]["_est"].predict_proba(R["scaler"].transform(F[FEATURES]))[:, 1]
+    p = R["best"][R["chosen"]]["_est"].predict_proba(R["scaler"].transform(design(F, R["features"], R["levels"])))[:, 1]
     return F.assign(_p=p, _filled=n_filled.to_numpy()), lack
+
+
+# ══════════════════════════════════════════════════════════════
+# 11. 탐색·전처리 화면용 도우미 (모두 학습용 데이터에만 적용)
+# ══════════════════════════════════════════════════════════════
+def var_type(c: str) -> str:
+    if c in NOMINAL:
+        return "범주형(순서 없음)"
+    if c == "INACTIVE":
+        return "범주형(0/1)"
+    if c in PAY or c in ("MAX_DELAY", "RECENT_WORSE", "OVER_LIMIT_N", "NOPAY_N"):
+        return "순서형(개월·횟수)"
+    return "수치형(연속)"
+
+
+def var_overview(R_tr: pd.DataFrame, F_tr: pd.DataFrame, cols: list[str]) -> pd.DataFrame:
+    """변수 목록: 이름, 유형, 자료형, 결측 수·비율, 고유값 수. 결측은 채우기 전 학습용 원본에서 센다."""
+    rows = []
+    for c in cols:
+        src = R_tr[c] if c in R_tr.columns else F_tr[c]
+        rows.append({"변수": c, "이름": kor(c), "구분": "파생" if c in DERIVED else "원본", "유형": var_type(c),
+                     "자료형": "정수" if (src.dropna() % 1 == 0).all() else "실수",
+                     "결측 수": int(src.isna().sum()), "결측 비율": float(src.isna().mean()), "고유값 수": int(src.nunique())})
+    return pd.DataFrame(rows)
+
+
+def vif_table(X: pd.DataFrame) -> pd.Series:
+    """VIF(분산팽창지수): 다른 변수들로 이 변수를 얼마나 설명할 수 있는지. 10 이상이면 정보가 겹친다고 봄."""
+    X = X.loc[:, X.std() > 0]
+    if X.shape[1] < 2:
+        return pd.Series(1.0, index=X.columns)
+    inv = np.linalg.pinv(np.corrcoef(X.to_numpy(dtype=float), rowvar=False))
+    return pd.Series(np.diag(inv), index=X.columns).sort_values(ascending=False)
+
+
+def iqr_outliers(x: pd.Series) -> dict:
+    """상자 그림 기준(사분위 범위의 1.5배 밖)으로 본 큰 값·작은 값의 개수."""
+    x = x.dropna().astype(float)
+    q1, q2, q3 = x.quantile([0.25, 0.5, 0.75])
+    lo, hi = q1 - 1.5 * (q3 - q1), q3 + 1.5 * (q3 - q1)
+    return {"최솟값": float(x.min()), "1사분위": float(q1), "중앙값": float(q2), "3사분위": float(q3), "최댓값": float(x.max()),
+            "아래 경계": float(lo), "위 경계": float(hi), "경계 밖 고객 수": int(((x < lo) | (x > hi)).sum()),
+            "경계 밖 비율": float(((x < lo) | (x > hi)).mean())}
