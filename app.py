@@ -14,6 +14,7 @@
 
 실행: streamlit run app.py   (접속 비밀번호: kmis)
 """
+import base64
 import hashlib
 import io
 import os
@@ -28,11 +29,24 @@ from sklearn.metrics import roc_auc_score, roc_curve
 import engine as core
 
 warnings.filterwarnings("ignore")
-ICON = "🛡️"                               # 연체를 '미리 막는다'는 뜻의 방패
-st.set_page_config(page_title="연체 예방 우선관리", page_icon=ICON, layout="wide")
-
-PASSWORD = "kmis"                         # 과제 지정 비밀번호
 HERE = os.path.dirname(os.path.abspath(__file__))
+_FAVICON = os.path.join(HERE, "assets", "mascot.png")
+st.set_page_config(page_title="연체 예방 우선관리", page_icon=_FAVICON if os.path.exists(_FAVICON) else None, layout="wide")
+
+
+def mascot(pose, height="1.5em", valign="-0.3em"):
+    """대표 캐릭터 '탐정이'(직접 그린 그림, assets 폴더)를 화면에 넣는 img 태그. 파일이 없으면 빈칸으로 둠.
+    pose: glass(돋보기) / hello(사원증) / list(명단)"""
+    try:
+        with open(os.path.join(HERE, "assets", f"mascot_{pose}.svg"), "rb") as f:
+            src = "data:image/svg+xml;base64," + base64.b64encode(f.read()).decode()
+    except OSError:
+        return ""
+    return f"<img src='{src}' alt='' style='height:{height}; vertical-align:{valign};'>"
+
+
+ICON = mascot("glass", "1.9em", "-0.45em")                  # 연체 위험을 미리 찾아내는 탐정
+PASSWORD = "kmis"                         # 과제 지정 비밀번호
 BLUE, ORANGE, AQUA, GRAY = "#5aaae8", "#f29b6c", "#4fc4a8", "#c5cbd3"   # 하늘색 파스텔 톤. 색각 이상에도 구분되는 조합으로 점검함
 RULE = "#98a3af"   # 기준선(점선)용 회색
 PAGES = ["1. 시작·데이터 올리기", "2. 데이터 탐색", "3. 전처리·변수·가정", "4. 모형 학습·비교",
@@ -63,7 +77,9 @@ st.markdown("""
 .card {border: 1px solid #cfe5f7; border-radius: 12px; padding: 14px 16px; background: #f6fbff; height: 100%;}
 .card h4 {margin: 0 0 6px 0; padding: 0; font-size: 1.0rem; color: #16324a;}
 .card p {margin: 0; color: #3b4a59; font-size: 0.92rem; line-height: 1.55;}
-.card .ic {display: inline-flex; align-items: center; justify-content: center; width: 34px; height: 34px; border-radius: 10px; background: #dff0fd; font-size: 1.1rem; margin-bottom: 8px;}
+.card .ic {display: inline-flex; align-items: center; justify-content: center; width: 56px; height: 56px; border-radius: 14px; background: #dff0fd; margin-bottom: 8px;}
+.card .ic img {vertical-align: middle !important;}
+.side-title {font-size: 1.25rem; font-weight: 700; color: #16324a; margin: 0 0 2px 0;}
 .big {font-size: 1.55rem; font-weight: 700; margin: 2px 0; color: #16324a;}
 .sub {color: #5d6b79; font-size: 0.85rem;}
 .bar {border-radius: 10px; padding: 10px 16px; background: #e6f3fd; border: 1px solid #b9d9f3; color: #16324a; font-weight: 600; text-align: center; margin: 8px 0 12px 0;}
@@ -423,7 +439,7 @@ def metric_row(m: dict):
 # 사이드바: 단계 이동, 금액 단위
 # ══════════════════════════════════════════════════════════════
 with st.sidebar:
-    st.markdown(f"### {ICON} 연체 예방 우선관리")
+    st.markdown(f"<div class='side-title'>{mascot('glass', '1.7em')} 연체 예방 우선관리</div>", unsafe_allow_html=True)
     st.caption("대출 후 사후관리 담당자용")
     page = st.radio("단계", PAGES, key="page", label_visibility="collapsed")
     st.divider()
@@ -458,9 +474,9 @@ if page == PAGES[0]:
 <span class='pill'>대출 후 사후관리</span><span class='pill soft'>데이터 탐색</span><span class='pill soft'>전처리·변수 선정</span>
 <span class='pill soft'>로지스틱 회귀 · 의사결정나무 · 신경망</span><span class='pill soft'>cut-off와 비용</span><span class='pill soft'>관리 명단과 사유</span></div>""", unsafe_allow_html=True)
     c1, c2, c3 = st.columns(3)
-    c1.markdown("<div class='card'><div class='ic'>👤</div><h4>누가 쓰나요</h4><p>공동 신용평가모형으로 대출 심사를 하는 중소형 저축은행의 <b>여신 사후관리 담당자</b>. 통계 전문 인력이 없어도 파일만 올리면 됩니다.</p></div>", unsafe_allow_html=True)
-    c2.markdown("<div class='card'><div class='ic'>🔍</div><h4>무엇이 다른가요</h4><p>대출을 내줄지 정하는 <b>승인 심사</b>가 아니라, 이미 빌려준 고객 중 <b>누구부터 챙길지</b>를 정합니다. 이미 연체된 고객만 보는 방식이 놓치는 고객을 찾습니다.</p></div>", unsafe_allow_html=True)
-    c3.markdown("<div class='card'><div class='ic'>📋</div><h4>무엇을 받나요</h4><p>문자 대상과 담당자 개별 안내 대상 <b>명단</b>, 고객별 <b>사유</b>, 현재 방식과 비교한 <b>예상 절감액</b>.</p></div>", unsafe_allow_html=True)
+    c1.markdown("<div class='card'><div class='ic'>" + mascot('hello', '46px') + "</div><h4>누가 쓰나요</h4><p>공동 신용평가모형으로 대출 심사를 하는 중소형 저축은행의 <b>여신 사후관리 담당자</b>. 통계 전문 인력이 없어도 파일만 올리면 됩니다.</p></div>", unsafe_allow_html=True)
+    c2.markdown("<div class='card'><div class='ic'>" + mascot('glass', '46px') + "</div><h4>무엇이 다른가요</h4><p>대출을 내줄지 정하는 <b>승인 심사</b>가 아니라, 이미 빌려준 고객 중 <b>누구부터 챙길지</b>를 정합니다. 이미 연체된 고객만 보는 방식이 놓치는 고객을 찾습니다.</p></div>", unsafe_allow_html=True)
+    c3.markdown("<div class='card'><div class='ic'>" + mascot('list', '46px') + "</div><h4>무엇을 받나요</h4><p>문자 대상과 담당자 개별 안내 대상 <b>명단</b>, 고객별 <b>사유</b>, 현재 방식과 비교한 <b>예상 절감액</b>.</p></div>", unsafe_allow_html=True)
     st.write("")
     has_data, trained = data_key() is not None, data_key() is not None and st.session_state.get("trained_key") == data_key()
     steps = [("1 데이터 올리기", "파일 점검, 분할 비율", has_data), ("2 탐색", "분포, 연체율, 관계", has_data), ("3 전처리·변수", "결측·이상치·인코딩", has_data),

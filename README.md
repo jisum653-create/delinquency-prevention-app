@@ -11,6 +11,7 @@
 |---|---|
 | `app.py` | 화면 (7개 단계) |
 | `engine.py` | 분석 엔진: 분할, 전처리, 변수 구성, 모형 학습, 비용 계산, 명단 |
+| `assets/` | 대표 캐릭터 '탐정이' 그림(직접 그린 SVG 3종과 탭 아이콘 PNG). 없어도 앱은 실행됨 |
 | `sample_credit.csv` | 예시 데이터 30,000명 (UCI Default of Credit Card Clients) |
 | `sample_credit_12000.csv` | 다른 결과 확인용 12,000명 |
 | `sample_this_month.csv` | 이번 달 고객 예시 1,000명 (정답 없음, 일부 빈칸) |
