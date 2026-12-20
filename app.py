@@ -821,13 +821,13 @@ elif page == PAGES[2]:
                 st.success("이 데이터에는 빈칸이 없습니다. 아래 방법은 빈칸이 있는 파일을 올렸을 때 자동으로 적용됩니다. (6단계 예시 파일에는 일부러 빈칸을 넣어 두었습니다.)")
             fill = P["fill"]
             how = pd.DataFrame([
-                ("신용한도", "학습용 중앙값", "금액이 한쪽으로 치우쳐 평균은 고액 고객에게 끌려감", f"{fill['LIMIT_BAL']:,.0f}"),
+                ("신용한도", "학습용 중앙값", "치우친 금액이라 평균은 고액 고객에게 끌려감", f"{fill['LIMIT_BAL']:,.0f}"),
                 ("청구액 6개", "학습용 중앙값", "크게 치우친 금액", f"최근 달 {fill['BILL_AMT1']:,.0f}"),
                 ("상환액 6개", "학습용 중앙값", "크게 치우친 금액", f"최근 달 {fill['PAY_AMT1']:,.0f}"),
                 ("상환상태 6개", "학습용 최빈값", "순서가 있는 코드라 평균은 뜻이 없음", f"최근 달 {fill['PAY_0']:,.0f}"),
-                ("핵심 항목(상환상태 6 + 청구액 6)이 절반 이상 빈 고객", "채우지 않고 '정보 부족'으로 분리", "추측으로 채운 값으로 연락 순서를 정하지 않기 위함", "-"),
-            ], columns=["대상", "채우는 방법", "이유", "이 데이터에서 구한 대체값"])
-            st.markdown("**채우는 방법** (대체값은 학습용에서만 계산)")
+                ("핵심 12개 항목의 절반 이상이 빈 고객", "채우지 않고 '정보 부족'으로 분리", "추측한 값으로 연락 순서를 정하지 않기 위함", "-"),
+            ], columns=["대상", "채우는 방법", "이유", "학습용에서 구한 값"])
+            st.markdown("**채우는 방법** (대체값은 학습용에서만 계산. 핵심 12개 항목 = 상환상태 6개 + 청구액 6개)")
             table(how)
 
         with t_out:
@@ -1346,7 +1346,8 @@ elif page == PAGES[5]:
             st.markdown("#### 정보 부족 고객")
             st.warning(f"{len(lack):,}명은 상환상태·청구액 12개 항목 중 절반 이상이 비어 있어 확률을 계산하지 않았습니다. 추측으로 채운 값으로 연락 순서를 정하지 않기 위해서입니다. 원장을 확인한 뒤 다시 올려 주세요.")
             show_cols = [c for c in ([id_col] if id_col else []) + ["비어 있는 핵심 항목 수", "LIMIT_BAL"] + core.PAY + core.BILL[:2] if c in lack.columns]
-            st.dataframe(lack[show_cols].style.format(na_rep="빈칸", precision=0, thousands=","), hide_index=True, width="stretch", height=220)
+            lack_view = lack[show_cols].apply(pd.to_numeric, errors="coerce").map(lambda v: "빈칸" if pd.isna(v) else f"{v:,.0f}")   # 비어 있는 칸을 '빈칸'으로 표시
+            st.dataframe(lack_view, hide_index=True, width="stretch", height=220)
             st.download_button("정보 부족 고객 내려받기 (CSV)", lack.to_csv(index=False).encode("utf-8-sig"), "정보부족_고객.csv", "text/csv")
 
         st.divider()
