@@ -6,9 +6,11 @@
  ② 전처리 내용과 모형에 넣을 변수를 확인·조정하고
  ③ 세 모형(로지스틱 회귀·의사결정나무·신경망)을 같은 조건에서 학습·비교하고
  ④ 연락 비용과 막을 수 있는 손실을 돈으로 계산해
- ⑤ 이번 달 누구에게 문자를 보내고 누구에게 담당자가 개별 안내할지 명단을 만든다.
+ ⑤ 이번 달 누구에게 문자를 보내고 누구에게 담당자가 개별 안내할지 명단을 만들고
+ ⑥ 단계별 결과를 한 장의 분석 보고서(HTML·PDF)로 내려받는다. 해석 문장은 Gemini가 쉬운 말로 정리한다.
 
-분석 로직은 engine.py에 있고, 이 파일은 화면만 담당한다. 분석 순서와 판단 근거는
+맨 앞 '개요' 화면에서 이 사이트의 개요, 사용자, 학습 목표, 단계별 기능을 먼저 보여 준다.
+분석 로직은 engine.py, 보고서 작성은 report.py에 있고, 이 파일은 화면만 담당한다. 분석 순서와 판단 근거는
 분석 검증 노트북(연체예방_분석검증.ipynb)과 같다. 분할 비율과 입력 변수의 기본값은
 노트북에서 정한 값(6:2:2, 14개)이며, 사용자가 바꾸면 같은 절차로 다시 계산한다.
 
@@ -27,6 +29,7 @@ import streamlit as st
 from sklearn.metrics import roc_auc_score, roc_curve
 
 import engine as core
+import report as rpt
 
 warnings.filterwarnings("ignore")
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -50,7 +53,9 @@ PASSWORD = "kmis"                         # 과제 지정 비밀번호
 BLUE, ORANGE, AQUA, GRAY = "#5aaae8", "#f29b6c", "#4fc4a8", "#c5cbd3"   # 하늘색 파스텔 톤. 색각 이상에도 구분되는 조합으로 점검함
 RULE = "#98a3af"   # 기준선(점선)용 회색
 PAGES = ["1. 시작·데이터 올리기", "2. 데이터 탐색", "3. 전처리·변수·가정", "4. 모형 학습·비교",
-         "5. cut-off·전략 비교", "6. 이번 달 관리 명단", "7. 가정·한계·출처"]
+         "5. cut-off·전략 비교", "6. 이번 달 관리 명단", "7. 가정·한계·출처", "8. 분석 보고서"]
+HOME = "개요 · 처음 오셨나요"                # 맨 앞 화면: 이 사이트가 무엇인지, 누가 쓰는지, 무엇을 배우는지
+MENU = [HOME] + PAGES
 DEFAULT_CFG = dict(sms_krw=30.0, call_krw=1500.0, loss_pct=9.0, sms_eff_pct=10.0, call_mult=2.0, false_krw=0.0,
                    cap_pct=5.0, unit_name="NT$", krw_per_unit=40.6, show="데이터 단위", krw_per_usd=1350.0)
 REC_SPLIT = dict(valid_pct=20, test_pct=20)          # 권장 분할: 학습 60 / 검증 20 / 평가 20
@@ -79,6 +84,15 @@ st.markdown("""
 .card p {margin: 0; color: #3b4a59; font-size: 0.92rem; line-height: 1.55;}
 .card .ic {display: inline-flex; align-items: center; justify-content: center; width: 56px; height: 56px; border-radius: 14px; background: #dff0fd; margin-bottom: 8px;}
 .card .ic img {vertical-align: middle !important;}
+.card ul {margin: 0; padding-left: 1.05rem; color: #3b4a59; font-size: 0.9rem; line-height: 1.55;}
+.card li {margin-bottom: 4px;}
+.tagline {display: inline-block; padding: 2px 10px; border-radius: 999px; background: #5aaae8; color: #fff; font-size: 0.74rem; font-weight: 700; margin: 0 0 6px 10px; vertical-align: top;}
+.card.fmap {background: #fff; min-height: 316px;}
+.card.fmap .hd {gap: 8px; margin-bottom: 6px;}
+.card.fmap .hd .num {width: 28px; height: 28px; font-size: 0.9rem;}
+.card.fmap .hd .ttl {font-size: 1.0rem;}
+.card.fmap p {margin-bottom: 8px; min-height: 3.1em;}
+.card.fmap .out {margin-top: 4px; padding-top: 6px; border-top: 1px dashed #cfe5f7; color: #2a6fa8; font-size: 0.82rem; font-weight: 600;}
 .side-title {font-size: 1.25rem; font-weight: 700; color: #16324a; margin: 0 0 2px 0;}
 .big {font-size: 1.55rem; font-weight: 700; margin: 2px 0; color: #16324a;}
 .sub {color: #5d6b79; font-size: 0.85rem;}
@@ -270,6 +284,16 @@ def custom_cached(data: bytes, name: str, target: str, valid_pct: int, test_pct:
     return core.fit_custom(prep_cached(data, name, target, valid_pct, test_pct, features), key, dict(params))
 
 
+def gemini_secret() -> tuple[str, str]:
+    """Gemini 키와 모델 이름. 배포 환경의 비밀 값(Secrets)이나 환경 변수에서 읽는다. 코드와 저장소에는 키를 적지 않는다."""
+    key, model = os.environ.get("GEMINI_API_KEY", ""), os.environ.get("GEMINI_MODEL", "")
+    try:
+        key, model = st.secrets.get("GEMINI_API_KEY", key), st.secrets.get("GEMINI_MODEL", model)
+    except Exception:                            # 비밀 값 파일이 없는 환경
+        pass
+    return str(key).strip(), (str(model).strip() or rpt.GEMINI_MODEL)
+
+
 def sample_bytes(fname: str) -> bytes:
     with open(os.path.join(HERE, fname), "rb") as f:
         return f.read()
@@ -441,7 +465,7 @@ def metric_row(m: dict):
 with st.sidebar:
     st.markdown(f"<div class='side-title'>{mascot('glass', '1.7em')} 연체 예방 우선관리</div>", unsafe_allow_html=True)
     st.caption("대출 후 사후관리 담당자용")
-    page = st.radio("단계", PAGES, key="page", label_visibility="collapsed")
+    page = st.radio("단계", MENU, key="page", label_visibility="collapsed")
     st.divider()
     st.markdown("**금액 단위**")
     cfg["unit_name"] = st.text_input("데이터의 금액 단위", cfg["unit_name"], help="올린 파일의 금액이 어떤 통화인지 적어 주세요. 예: NT$, 원")
@@ -464,25 +488,106 @@ with st.sidebar:
 U = unit_label()
 
 
+def go(target: str):
+    """버튼으로 다른 단계로 이동(옆 메뉴의 선택을 바꿈)"""
+    st.session_state["page"] = target
+
+
+def start_sample():
+    """예시 데이터를 불러오고 1단계로 이동"""
+    st.session_state.update(train_bytes=sample_bytes("sample_credit.csv"), train_name="예시 데이터 (30,000명)", target=None, trained_key=None)
+    setup["features"] = list(core.FEATURES)
+    st.session_state["page"] = PAGES[0]
+
+
+# ══════════════════════════════════════════════════════════════
+# 개요: 이 사이트가 무엇인지, 누가 쓰는지, 무엇을 배우는지, 어떤 기능이 있는지 (맨 앞 화면)
+# ══════════════════════════════════════════════════════════════
+if page == HOME:
+    st.markdown(f"""<div class='hero'><h1>{ICON} 연체 예방 우선관리</h1>
+<p>대출을 내준 <b>뒤</b>, 이번 달 누구에게 먼저 연락해야 연체를 막을 수 있는지 <b>돈 기준</b>으로 정해 주는 사후관리 웹앱입니다.
+고객 파일을 올리면 탐색, 전처리, 모형 비교, 전략 비교, 관리 명단, 분석 보고서까지 한 흐름으로 진행됩니다.</p>
+<span class='pill'>대출 후 사후관리</span><span class='pill soft'>다음 달 연체 예측</span><span class='pill soft'>돈 기준 우선순위</span>
+<span class='pill soft'>관리 명단과 사유</span><span class='pill soft'>분석 보고서 내려받기</span></div>""", unsafe_allow_html=True)
+
+    c1, c2, c3 = st.columns(3)
+    c1.markdown("<div class='card'><div class='ic'>" + mascot('glass', '46px') + "</div><span class='tagline'>개요</span><h4>이 사이트는 무엇인가요</h4>"
+                "<ul><li>대출을 내줄지 정하는 <b>승인 심사</b>가 아니라, 이미 빌려준 고객 중 <b>누구부터 챙길지</b>를 정합니다.</li>"
+                "<li>고객별 <b>다음 달 연체 확률</b>을 예측하고, 청구액과 손실률을 곱해 <b>기대 절감액</b>을 계산합니다.</li>"
+                "<li>문자는 넓게, 담당자 개별 안내는 기대 절감액이 큰 순서로 배정합니다.</li>"
+                "<li>이미 연체된 고객만 보는 방식이 놓치는 고객을 찾습니다.</li></ul></div>", unsafe_allow_html=True)
+    c2.markdown("<div class='card'><div class='ic'>" + mascot('hello', '46px') + "</div><span class='tagline'>사용자</span><h4>누가, 언제 쓰나요</h4>"
+                "<ul><li><b>누가</b> · 공동 신용평가모형으로 대출 심사를 하는 중소형 저축은행의 <b>여신 사후관리 담당자</b></li>"
+                "<li><b>언제</b> · 매달 관리 대상 고객과 연락 순서를 정할 때</li>"
+                "<li><b>준비물</b> · 고객 파일(CSV·엑셀) 하나. 신용한도와 최근 6개월의 상환상태·청구액·상환액이 있으면 됩니다.</li>"
+                "<li>통계 전문 인력이 없어도 됩니다. 화면마다 쉬운 설명과 판단 이유가 붙어 있습니다.</li></ul></div>", unsafe_allow_html=True)
+    c3.markdown("<div class='card'><div class='ic'>" + mascot('list', '46px') + "</div><span class='tagline'>학습 목표</span><h4>무엇을 배우고 알게 되나요</h4>"
+                "<ul><li><b>모형이 배우는 것(정답)</b> · 다음 달 연체 발생 여부 (1 = 연체 발생, 0 = 정상 납부)</li>"
+                f"<li><b>배우는 재료(입력 변수)</b> · 상환상태·청구액·상환액·한도로 만든 추천 변수 {len(core.FEATURES)}개</li>"
+                "<li><b>잘 배웠는지 보는 기준</b> · 정확도가 아니라 <b>예상 절감액</b>(놓친 연체와 헛된 연락의 비용)</li>"
+                "<li><b>사용자가 알게 되는 것</b> · 어떤 고객이 위험한지, 어떤 모형과 기준을 왜 골랐는지, 이번 달 누구에게 연락할지</li></ul></div>", unsafe_allow_html=True)
+    st.write("")
+
+    st.markdown("#### 처음이라면 이렇게 시작하세요")
+    q1, q2 = st.columns([3.2, 1])
+    with q1:
+        st.markdown("<div class='flow'>"
+                    "<div class='st on'><b>① 데이터 올리기</b><span>1단계: 내 파일 또는 예시</span></div>"
+                    "<div class='st'><b>② 탐색·전처리</b><span>2~3단계: 살펴보고 다듬기</span></div>"
+                    "<div class='st'><b>③ 모형 학습</b><span>4단계: 버튼 한 번, 10~40초</span></div>"
+                    "<div class='st'><b>④ 전략·명단</b><span>5~6단계: 절감액, 연락 대상</span></div>"
+                    "<div class='st'><b>⑤ 보고서 받기</b><span>8단계: 한 파일로 내려받기</span></div></div>", unsafe_allow_html=True)
+    with q2:
+        st.button("예시 데이터로 바로 시작", type="primary", width="stretch", on_click=start_sample, help="대만 신용카드 고객 30,000명 예시 데이터를 불러오고 1단계로 이동합니다.")
+        st.button("내 파일 올리러 가기", width="stretch", on_click=go, args=(PAGES[0],))
+    st.write("")
+
+    st.markdown("#### 기능 지도: 단계마다 무엇을 할 수 있나요")
+    st.caption("왼쪽 메뉴의 순서와 같습니다. 카드 아래 버튼을 누르면 그 단계로 이동합니다.")
+    FMAP = [
+        ("시작·데이터 올리기", "고객 파일을 올리고 학습·검증·평가 비율을 정합니다.", ["파일 점검", "정답 열 선택", "분할 비율 조정"], "분석 준비가 끝난 데이터"),
+        ("데이터 탐색", "어떤 고객이 다음 달에 연체하는지 그래프로 살펴봅니다.", ["변수별 연체율", "그래프 5종 직접 그리기", "주목할 고객군"], "위험 신호에 대한 이해"),
+        ("전처리·변수·가정", "빈칸, 큰 값, 범주형 변수를 다듬고 변수와 비용 가정을 정합니다.", ["결측치·이상치", "인코딩 3가지 비교", "변수 넣고 빼기", "비용·효과 가정"], "모형에 넣을 입력 표"),
+        ("모형 학습·비교", "로지스틱 회귀, 의사결정나무, 신경망을 같은 조건에서 비교합니다.", ["세 모형 자동 학습", "설정·cut-off 직접 조정", "ROC·혼동행렬"], "최종 모형과 선택 이유"),
+        ("cut-off·전략 비교", "기준을 돈으로 정하고 현재 방식과 예상 절감액을 비교합니다.", ["비용이 가장 낮은 cut-off", "현재 방식 대 제안 방식", "가정을 바꿔 보기"], "예상 절감액 비교"),
+        ("이번 달 관리 명단", "이번 달 고객 파일로 문자 대상과 개별 안내 대상을 정합니다.", ["연락 단계 배정", "고객별 사유", "분포 변화 점검", "명단 내려받기"], "관리 명단(CSV)"),
+        ("가정·한계·출처", "결과를 읽을 때 알아야 할 가정, 한계, 근거 자료를 모았습니다.", ["가정의 근거", "한계", "출처 링크"], "결과를 읽는 기준"),
+        ("분석 보고서", "1~7단계 결과를 한 장의 보고서로 묶고 쉬운 해석을 붙입니다.", ["AI 해석(Gemini)", "핵심 요약", "HTML·PDF 내려받기"], "분석 보고서 파일"),
+    ]
+    for r in range(0, len(FMAP), 4):
+        cols = st.columns(4)
+        for i, col in zip(range(r, r + 4), cols):
+            name, what, feats, out = FMAP[i]
+            col.markdown(f"<div class='card fmap'><div class='hd'><span class='num'>{i + 1}</span><span class='ttl'>{name}</span></div><p>{what}</p>"
+                         + "".join(f"<span class='kw'>{w}</span>" for w in feats) + f"<div class='out'>결과물 · {out}</div></div>", unsafe_allow_html=True)
+            col.button(f"{i + 1}단계 열기", key=f"go_{i}", width="stretch", on_click=go, args=(PAGES[i],))
+        st.write("")
+
+    with st.expander("용어 풀이: 화면에 자주 나오는 말"):
+        table(pd.DataFrame([
+            ("연체", "갚기로 한 날까지 갚지 못한 상태. 이 도구의 정답은 '다음 달 연체 발생 여부'입니다."),
+            ("학습용·검증용·평가용", "데이터를 셋으로 나눈 것. 학습용으로 배우고, 검증용으로 모형과 기준을 고르고, 평가용은 마지막에 한 번만 확인합니다."),
+            ("전처리", "빈칸을 채우고 큰 값을 다루고 단위를 맞추는 등, 모형이 읽을 수 있게 데이터를 다듬는 일"),
+            ("인코딩", "범주형 변수 → 숫자 변환. '남·여'처럼 종류를 나타내는 값을 모형이 계산할 수 있는 숫자로 바꾸는 일"),
+            ("cut-off", "연체 확률이 이 값 이상이면 '연체할 고객'으로 보는 기준선. 낮추면 더 많이 찾지만 헛된 연락도 늘어납니다."),
+            ("AUC", "모형이 연체 고객과 정상 고객을 얼마나 잘 가려내는지 나타내는 값. 0.5는 무작위, 1에 가까울수록 좋습니다."),
+            ("민감도(재현율)", "실제 연체 고객 중 모형이 찾아낸 비율"),
+            ("예상 절감액", "연락으로 막을 것으로 예상되는 손실에서 연락 비용을 뺀 금액. 가정에 따른 예상값입니다."),
+            ("문자 · 개별 안내", "문자는 비용이 싸서 넓게 보내고, 담당자 개별 안내는 인원 한도가 있어 기대 절감액이 큰 고객부터 배정합니다."),
+        ], columns=["용어", "쉬운 설명"]))
+
+
 # ══════════════════════════════════════════════════════════════
 # 1. 시작·데이터 올리기 (분할 비율도 여기서 정함: 탐색을 학습용만으로 하려면 분할이 먼저여야 함)
 # ══════════════════════════════════════════════════════════════
-if page == PAGES[0]:
-    st.markdown(f"""<div class='hero'><h1>{ICON} 연체 예방 우선관리</h1>
-<p>대출을 내준 <b>뒤</b>, 이번 달 누구에게 먼저 연락해야 연체를 막을 수 있는지 <b>돈 기준</b>으로 정해 드립니다.
-고객 파일을 올리면 탐색, 전처리, 모형 비교, 전략 비교, 관리 명단까지 한 흐름으로 진행됩니다.</p>
-<span class='pill'>대출 후 사후관리</span><span class='pill soft'>데이터 탐색</span><span class='pill soft'>전처리·변수 선정</span>
-<span class='pill soft'>로지스틱 회귀 · 의사결정나무 · 신경망</span><span class='pill soft'>cut-off와 비용</span><span class='pill soft'>관리 명단과 사유</span></div>""", unsafe_allow_html=True)
-    c1, c2, c3 = st.columns(3)
-    c1.markdown("<div class='card'><div class='ic'>" + mascot('hello', '46px') + "</div><h4>누가 쓰나요</h4><p>공동 신용평가모형으로 대출 심사를 하는 중소형 저축은행의 <b>여신 사후관리 담당자</b>. 통계 전문 인력이 없어도 파일만 올리면 됩니다.</p></div>", unsafe_allow_html=True)
-    c2.markdown("<div class='card'><div class='ic'>" + mascot('glass', '46px') + "</div><h4>무엇이 다른가요</h4><p>대출을 내줄지 정하는 <b>승인 심사</b>가 아니라, 이미 빌려준 고객 중 <b>누구부터 챙길지</b>를 정합니다. 이미 연체된 고객만 보는 방식이 놓치는 고객을 찾습니다.</p></div>", unsafe_allow_html=True)
-    c3.markdown("<div class='card'><div class='ic'>" + mascot('list', '46px') + "</div><h4>무엇을 받나요</h4><p>문자 대상과 담당자 개별 안내 대상 <b>명단</b>, 고객별 <b>사유</b>, 현재 방식과 비교한 <b>예상 절감액</b>.</p></div>", unsafe_allow_html=True)
-    st.write("")
+elif page == PAGES[0]:
+    header("1단계", "시작, 데이터 올리기", "과거 고객 파일을 올리고 학습·검증·평가 비율을 정합니다. 이 사이트가 처음이라면 왼쪽 메뉴 맨 위의 **개요**에서 전체 기능을 먼저 볼 수 있습니다.", "파일 하나로 시작")
     has_data, trained = data_key() is not None, data_key() is not None and st.session_state.get("trained_key") == data_key()
     steps = [("1 데이터 올리기", "파일 점검, 분할 비율", has_data), ("2 탐색", "분포, 연체율, 관계", has_data), ("3 전처리·변수", "결측·이상치·인코딩", has_data),
-             ("4 모형 비교", "세 모형 학습과 선택", trained), ("5 전략 비교", "cut-off, 예상 절감액", trained), ("6 관리 명단", "문자·개별 안내 대상", trained), ("7 근거", "가정, 한계, 출처", True)]
+             ("4 모형 비교", "세 모형 학습과 선택", trained), ("5 전략 비교", "cut-off, 예상 절감액", trained), ("6 관리 명단", "문자·개별 안내 대상", trained),
+             ("7 근거", "가정, 한계, 출처", True), ("8 보고서", "한 파일로 내려받기", trained)]
     st.markdown("<div class='flow'>" + "".join(f"<div class='st {'on' if on else ''}'><b>{a}</b><span>{b}</span></div>" for a, b, on in steps) + "</div>", unsafe_allow_html=True)
-    st.caption("하늘색으로 칠해진 단계는 지금 바로 볼 수 있습니다. 4~6단계는 4단계에서 모형을 학습하면 열립니다.")
+    st.caption("하늘색으로 칠해진 단계는 지금 바로 볼 수 있습니다. 4~6단계와 8단계는 4단계에서 모형을 학습하면 열립니다.")
     st.write("")
 
     st.markdown("#### 과거 고객 데이터 올리기")
@@ -886,8 +991,97 @@ elif page == PAGES[2]:
                        "평균과 표준편차는 학습용에서만 계산합니다. 중앙값 기준(로버스트) 방식은 값이 좁은 구간에 몰린 변수에서 극단값이 오히려 커져 쓰지 않았습니다.")
 
         with t_enc:
-            st.markdown("#### 인코딩: 코드로 된 변수를 모형이 읽을 수 있게")
-            st.markdown("**① 상환상태 코드 → 연체 개월 수 (순서형)**")
+            st.markdown("#### 인코딩: 범주형 변수 → 숫자 변환, 그룹화")
+            st.write("**인코딩**은 '남·여', '대학·고교'처럼 종류를 나타내는 **범주형 변수를 모형이 계산할 수 있는 숫자로 바꾸는 일**입니다. "
+                     "종류가 너무 잘게 나뉘어 있으면 먼저 비슷한 값끼리 **묶습니다(그룹화)**. 바꾸는 방법은 아래 세 가지이고, 변수의 성질에 따라 골라 씁니다.")
+            e1, e2, e3 = st.columns(3)
+            e1.markdown("<div class='card'><span class='tagline' style='margin-left:0'>라벨 인코딩</span><h4>종류마다 번호표 붙이기</h4>"
+                        "<ul><li><b>예</b> · 남 → 1, 여 → 2</li><li>숫자는 이름표일 뿐, <b>크기에 뜻이 없습니다.</b></li>"
+                        "<li><b>알맞은 곳</b> · 정답 열(0/1), 크기를 계산하지 않는 나무 모형</li>"
+                        "<li><b>주의</b> · 로지스틱 회귀와 신경망은 '2는 1의 두 배'로 계산해 버립니다.</li>"
+                        "<li><b>이 앱에서는</b> · 올린 파일의 성별·학력·결혼 코드가 이 상태입니다. 그대로는 모형에 넣지 않습니다.</li></ul></div>", unsafe_allow_html=True)
+            e2.markdown("<div class='card'><span class='tagline' style='margin-left:0'>순서형(Ordinal) 인코딩</span><h4>순서대로 숫자 매기기</h4>"
+                        "<ul><li><b>예</b> · 연체 없음 → 0, 1개월 연체 → 1, 2개월 연체 → 2</li><li>숫자가 클수록 정도가 큽니다. <b>크기에 뜻이 있습니다.</b></li>"
+                        "<li><b>알맞은 곳</b> · 등급, 단계, 개월 수처럼 순서가 있는 변수</li>"
+                        "<li><b>주의</b> · 한 칸의 간격이 같다고 보고 계산합니다.</li>"
+                        "<li><b>이 앱에서는</b> · 상환상태 6개를 '연체 개월 수'로 바꿔 넣습니다.</li></ul></div>", unsafe_allow_html=True)
+            e3.markdown("<div class='card'><span class='tagline' style='margin-left:0'>원-핫(One-Hot) 인코딩</span><h4>종류마다 0/1 칸 만들기</h4>"
+                        "<ul><li><b>예</b> · 결혼 여부 → '미혼인가(0/1)', '기타인가(0/1)'</li><li>더미 변수라고도 합니다. 종류 사이에 <b>순서를 만들지 않습니다.</b></li>"
+                        "<li><b>알맞은 곳</b> · 순서가 없고 종류가 적은 변수</li>"
+                        "<li><b>주의</b> · 종류가 많으면 열이 그만큼 늘어납니다.</li>"
+                        "<li><b>이 앱에서는</b> · 성별·학력·결혼을 '변수 선정' 탭에서 직접 넣을 때 씁니다.</li></ul></div>", unsafe_allow_html=True)
+            st.caption("참고(수업 기준) · 범주가 5개를 넘는 변수는 더미(원-핫) 처리하지 않는 편이 좋습니다. 열이 범주 수만큼 늘고 범주마다 고객 수가 적어져 결과가 불안정해지기 때문입니다. "
+                       "이럴 때는 먼저 그룹화로 범주를 줄이거나, 순서가 있으면 순서형으로 넣습니다.")
+
+            # ── 이 데이터의 범주형 변수별 처리 ──
+            st.markdown("**이 데이터의 범주형 변수는 이렇게 바꿨습니다** (값 목록은 학습용에서만 확인)")
+            try:
+                raw_tr = read_bytes(st.session_state["train_bytes"], st.session_state["train_name"]).reindex(F.index)   # 그룹화 전 원래 코드(학습용 고객만)
+            except Exception:
+                raw_tr = pd.DataFrame(index=F.index)
+            n_pay_raw = int(pd.Series(F["PAY_0_RAW"]).nunique())
+            n_pay = int(F["PAY_0"].nunique())
+            plan = [("상환상태 6개 (최근 달 ~ 5개월 전)", n_pay_raw, "-2 · -1 · 0 → 0(연체 없음)", n_pay, "있음", "순서형 인코딩",
+                     ("범주가 5개를 넘고 " if n_pay > 5 else "") + "연체가 길수록 연체율이 높아지는 순서가 있어, 더미로 펼치지 않고 연체 개월 수 그대로 넣음",
+                     "넣음" if any(f_ in setup["features"] for f_ in core.PAY) else "파생 변수로 반영")]
+            grp_txt = {"SEX": "없음", "EDUCATION": "설명서에 없는 값 0 · 5 · 6 → 기타", "MARRIAGE": "설명서에 없는 값 0 → 기타"}
+            for f_ in core.NOMINAL:
+                if f_ in F.columns:
+                    n_before = int(pd.to_numeric(raw_tr[f_], errors="coerce").nunique()) if f_ in raw_tr.columns else int(F[f_].nunique())
+                    n_after = int(F[f_].nunique())
+                    plan.append((core.kor(f_), n_before, grp_txt[f_], n_after, "없음", "원-핫 인코딩" if n_after <= 5 else "그룹화 후 원-핫 인코딩",
+                                 f"순서가 없고 범주가 {n_after:,}개로 적어 0/1 열로 펼침" if n_after <= 5 else f"범주가 {n_after:,}개로 많아 더 묶는 것을 권함",
+                                 "넣음" if f_ in setup["features"] else "넣지 않음(추천에서 제외)"))
+            plan.append(("정답 (다음 달 연체 여부)", 2, "없음", 2, "해당 없음", "라벨 인코딩", "연체 발생 = 1, 정상 납부 = 0으로 번호표만 붙임", "정답"))
+            st.table(pd.DataFrame(plan, columns=["변수", "원래 범주 수", "그룹화", "그룹화 후 범주 수", "순서", "쓴 방법", "이유", "모형 입력"]).set_index("변수"))   # 글이 길어 줄바꿈되는 표로 보여 줌
+
+            # ── 한 변수를 세 방법으로 바꿔 보기 ──
+            st.divider()
+            st.markdown("#### 직접 비교: 한 변수를 세 방법으로 바꾸면")
+            demo_opts = [f_ for f_ in core.NOMINAL if f_ in F.columns] + ["PAY_0"]
+            demo_name = lambda c: "최근 달 상환상태" if c == "PAY_0" else core.kor(c)
+            d1, d2 = st.columns([1, 2.6])
+            with d1:
+                dv = st.selectbox("변수 선택", demo_opts, format_func=demo_name, key="enc_demo")
+                if dv == "PAY_0":
+                    codes = sorted(pd.Series(F["PAY_0_RAW"]).dropna().unique().tolist())
+                    names = ["연체 없음" if v <= 0 else f"{int(v):,}개월 연체" for v in codes]
+                    counts = [int((F["PAY_0_RAW"] == v).sum()) for v in codes]
+                    ordinal = [f"{int(max(v, 0)):,}" for v in codes]
+                    has_order = True
+                else:
+                    codes = sorted(F[dv].dropna().unique().tolist())
+                    names = [core.VALUE_NAMES[dv].get(int(v), str(v)) for v in codes]
+                    counts = [int((F[dv] == v).sum()) for v in codes]
+                    ordinal = ["쓰지 않음"] * len(codes)
+                    has_order = False
+                n_cat = len(codes)
+                use = "순서형 인코딩" if has_order else ("원-핫 인코딩" if n_cat <= 5 else "그룹화 후 원-핫 인코딩")
+                st.markdown(f"<div class='card'><div class='sub'>범주 수</div><div class='big'>{n_cat:,}개</div>"
+                            f"<div class='sub'>순서 {'있음' if has_order else '없음'} · 이 앱의 선택: <b>{use}</b></div></div>", unsafe_allow_html=True)
+            with d2:
+                code_txt = [f"{int(v):,}" for v in codes]
+                oh_names = [f"코드 {c_}" for c_ in code_txt] if dv == "PAY_0" else names          # 원-핫 열 이름
+                cmp_ = pd.DataFrame({"파일의 코드": code_txt, "뜻": names, "학습용 고객 수": [f"{c_:,}명" for c_ in counts], "라벨 인코딩(번호표)": [f"{i:,}" for i in range(n_cat)],
+                                     "순서형 인코딩(크기에 뜻)": ordinal, "원-핫 인코딩(0/1 열)": ["기준(모든 열이 0)" if i == 0 else f"'{oh_names[i]}' 열만 1" for i in range(n_cat)]})
+                st.table(cmp_.set_index("파일의 코드"))
+            oh = pd.DataFrame(np.eye(n_cat, dtype=int)[:, 1:], columns=[oh_names[i] for i in range(1, n_cat)])
+            oh.insert(0, "값", [f"{c_} ({n_})" for c_, n_ in zip(code_txt, names)])
+            with st.expander(f"원-핫 인코딩으로 펼치면 생기는 0/1 열 {n_cat - 1:,}개 보기", expanded=(n_cat > 5)):
+                table(oh)
+            if dv == "PAY_0":
+                st.info(f"**판단** · 최근 달 상환상태는 범주가 {n_cat:,}개라 원-핫으로 펼치면 열이 {n_cat - 1:,}개 생기고, 고객이 몇 명뿐인 열도 생깁니다. "
+                        "순서가 있는 변수이므로 0 이하 코드를 '연체 없음(0)'으로 묶은 뒤 **연체 개월 수(순서형)** 로 넣었습니다. 열은 1개로 충분합니다.")
+            elif n_cat <= 5:
+                st.info(f"**판단** · {rpt.josa(core.kor(dv), '은', '는')} 범주가 {n_cat:,}개이고 순서가 없습니다. 라벨 인코딩 숫자를 그대로 넣으면 모형이 크기로 오해하므로, "
+                        f"넣을 때는 **원-핫 인코딩**으로 0/1 열 {n_cat - 1:,}개를 만듭니다. 첫 범주는 기준으로 두어 열을 만들지 않습니다.")
+            else:
+                st.warning(f"**판단** · {rpt.josa(core.kor(dv), '은', '는')} 범주가 {n_cat:,}개로 5개를 넘습니다. 원-핫으로 펼치기 전에 비슷한 값끼리 더 묶는 것이 좋습니다.")
+
+            # ── 실제로 적용한 내용 ──
+            st.divider()
+            st.markdown("#### 실제로 적용한 내용")
+            st.markdown("**① 그룹화 + 순서형 인코딩: 상환상태 코드 → 연체 개월 수**")
             rawc = pd.Series(F["PAY_0_RAW"].to_numpy(), dtype=float)
             g = pd.DataFrame({"코드": rawc, "y": y.to_numpy()}).groupby("코드")["y"].agg(["size", "mean"]).reset_index()
             g.columns = ["원래 코드", "고객 수", "연체율"]
@@ -903,10 +1097,11 @@ elif page == PAGES[2]:
                     color=alt.Color("묶음:N", scale=alt.Scale(domain=["0으로 합친 값", "그대로 둔 값"], range=[GRAY, BLUE]), legend=alt.Legend(orient="top", title=None)),
                     tooltip=["코드:N", alt.Tooltip("고객 수:Q", format=","), alt.Tooltip("연체율:Q", format=".2%")])
                 st.altair_chart(ch.properties(height=300), width="stretch")
-            st.info("**판단** · 0 이하 코드(-2, -1, 0)는 공식 설명서에 뜻이 다 나와 있지 않고 연체율에도 순서가 없어, 모두 '연체 없음(0)'으로 합쳤습니다. "
-                    "1 이상은 연체 개월 수라 길수록 연체율이 차례로 커지므로 숫자 그대로 씁니다.")
-            st.markdown("**② 순서 없는 범주형(성별·학력·결혼) → 원-핫 인코딩**")
-            st.write("이 변수들은 추천 변수에서 빠져 있습니다. '변수 선정' 탭에서 직접 넣으면, 숫자의 크기에 뜻이 없으므로 값마다 0/1 열로 펼쳐서 넣습니다. 값 목록은 학습용에서만 정합니다.")
+            st.info("**판단** · 0 이하 코드(-2, -1, 0)는 공식 설명서에 뜻이 다 나와 있지 않고 연체율에도 순서가 없어, 모두 '연체 없음(0)'으로 합쳤습니다(그룹화). "
+                    "1 이상은 연체 개월 수라 길수록 연체율이 차례로 커지므로 숫자 그대로 씁니다(순서형).")
+            st.markdown("**② 그룹화 + 원-핫 인코딩: 순서 없는 범주형(성별·학력·결혼)**")
+            st.write("이 변수들은 추천 변수에서 빠져 있습니다. '변수 선정' 탭에서 직접 넣으면, 숫자의 크기에 뜻이 없으므로 값마다 0/1 열로 펼쳐서 넣습니다. "
+                     "학력과 결혼은 설명서에 없는 값을 먼저 '기타'로 묶어 범주를 5개 이하로 줄였습니다. 값 목록은 학습용에서만 정합니다.")
             enc_rows = []
             for f_ in core.NOMINAL:
                 if f_ in F.columns:
@@ -1321,6 +1516,7 @@ elif page == PAGES[5]:
         st.markdown(f"#### {st.session_state['month_name']}")
         st.write(f"**예측 가능 {len(S):,}명, 정보 부족 {len(lack):,}명.** 예측 가능 고객 중 {n_fill:,}명은 빈칸을 학습용 값으로 채워 계산했습니다.")
         K = st.number_input("이번 달 개별 안내 가능 인원(명)", 0, len(S), int(round(len(S) * cfg["cap_pct"] / 100)), 10)
+        st.session_state["month_K_saved"] = int(K)          # 8단계 보고서가 같은 인원으로 계산하도록 남겨 둠
         sms, call = core.make_plan(p, e, C, K)
         cur = core.current_plan(S["PAY_0_RAW"].to_numpy(), e, K)
         ex_new, ex_cur = core.expected_saving(p, e, sms, call, C), core.expected_saving(p, e, *cur, C)
@@ -1389,7 +1585,7 @@ elif page == PAGES[5]:
 # ══════════════════════════════════════════════════════════════
 # 7. 가정·한계·출처
 # ══════════════════════════════════════════════════════════════
-else:
+elif page == PAGES[6]:
     header("7단계", "가정, 한계, 출처", "이 도구의 결과를 읽을 때 알아야 할 내용입니다.", "결과를 읽기 전에")
     a, b = st.columns(2)
     with a:
@@ -1430,3 +1626,98 @@ else:
             "- 문자 효과: [Bursztyn 외](https://www.nber.org/papers/w21611), [Medina 2021](https://ideas.repec.org/a/oup/rfinst/v34y2021i5p2580-2607..html), [Cadena·Schoar 2011](https://www.nber.org/papers/w17020)\n"
             "- 개별 안내 효과: [Karlan 외 2013](https://www.povertyactionlab.org/sites/default/files/research-paper/316_74%20text%20messages%20Aug2013.pdf), [Cochrane 2013](https://pubmed.ncbi.nlm.nih.gov/24310741/), [Choi 외 2025](https://www.nber.org/system/files/working_papers/w33669/w33669.pdf)")
         st.caption("분석 과정과 판단 근거는 분석 검증 노트북(연체예방_분석검증.ipynb)에 단계별로 정리되어 있습니다.")
+
+
+# ══════════════════════════════════════════════════════════════
+# 8. 분석 보고서: 1~7단계 결과를 한 파일로 묶고, Gemini가 쉬운 말로 해석을 붙임
+# ══════════════════════════════════════════════════════════════
+elif page == PAGES[7]:
+    header("8단계", "분석 보고서", "1~7단계에서 분석한 결과를 한 장의 보고서로 묶어 파일로 내려받습니다. 해석 문장은 AI(Gemini)가 뒤에서 쉬운 말로 정리합니다.", "한 파일로 정리")
+    T = get_model()
+    if T:
+        C = cost_dict()
+        D = core.decide(T, C, cfg["cap_pct"] / 100)
+        secret_key, model_name = gemini_secret()
+        has_month = st.session_state.get("month_bytes") is not None
+        left, right = st.columns([1, 1.35])
+        with left:
+            st.markdown("#### 보고서 설정")
+            author = st.text_input("작성자·기관 이름 (선택)", key="rep_author", max_chars=40, help="보고서 머리띠에 들어갑니다. 비워 두어도 됩니다.")
+            inc_month = st.checkbox("이번 달 관리 명단 요약 넣기", value=has_month, disabled=not has_month,
+                                    help="6단계에서 이번 달 고객 파일을 올리면 켤 수 있습니다. 연락 대상 인원, 기대 절감액, 개별 안내 상위 10명이 들어갑니다.")
+            if not has_month:
+                st.caption(f"이번 달 파일이 아직 없습니다. **{PAGES[5]}**에서 파일을 올리면 명단 요약도 보고서에 들어갑니다.")
+            user_key = st.session_state.get("rep_key", "").strip()
+            use_key = user_key or secret_key
+            mode = st.radio("해석 문장을 누가 쓰나요", ["AI 해석 (Gemini)", "기본 해석 (규칙으로 만든 문장)"], key="rep_mode",
+                            help="AI 해석은 Gemini가 표의 숫자를 읽고 쉬운 말로 풀어 줍니다. 기본 해석은 인터넷 연결 없이 정해진 문장 틀로 만듭니다.")
+            st.caption("Gemini 연결: " + ("준비됨" if use_key else "키가 없어 기본 해석으로 만듭니다") + ". Gemini에는 표에 있는 **집계 숫자와 설정만** 보내고, 고객 한 명 한 명의 정보와 명단은 보내지 않습니다.")
+            with st.expander("Gemini 키 직접 넣기 (선택)"):
+                st.text_input("Gemini API 키", type="password", key="rep_key", help="이 접속에서만 쓰고 저장하지 않습니다. 키는 Google AI Studio에서 무료로 만들 수 있습니다.")
+                st.caption("앱 관리자가 비밀 값 GEMINI_API_KEY를 등록해 두었다면 넣지 않아도 됩니다.")
+        with right:
+            st.markdown("#### 보고서에 들어가는 내용")
+            table(pd.DataFrame([
+                ("머리띠·핵심 지표", "최종 모형, 예상 절감액, 연락 대상, cut-off", "전체"),
+                ("핵심 요약", "결론 한 문장과 요약 3~4줄 (AI 해석)", "전체"),
+                ("01 데이터 현황", "고객 수, 연체율, 빈칸, 분할 결과", "1단계"),
+                ("02 데이터 탐색", "연체 개월별 연체율, 주목할 고객군", "2단계"),
+                ("03 전처리·변수·가정", "결측치·이상치·인코딩, 변수, 비용·효과 가정", "3단계"),
+                ("04 모형 학습과 비교", "세 모형 비교, 학습·검증·평가 성과, 영향이 큰 변수", "4단계"),
+                ("05 cut-off와 전략 비교", "두 실수의 비용, 현재 방식 대 제안 방식", "5단계"),
+                ("06 이번 달 관리 명단", "연락 대상, 기대 절감액, 개별 안내 상위 10명", "6단계"),
+                ("할 일·유의사항", "담당자가 할 일 3가지, 결과의 한계", "7단계"),
+            ], columns=["구성", "내용", "단계"]))
+            st.caption("지금 화면의 설정(분할 비율, 변수, 비용·효과 가정, 금액 단위)이 그대로 반영됩니다. 설정을 바꾸면 보고서를 다시 만들어 주세요.")
+
+        K_month = st.session_state.get("month_K_saved")
+        rep_key = hashlib.md5(repr((data_key(), sorted(cfg.items()), st.session_state.get("month_name") if inc_month else None, K_month if inc_month else None,
+                                    mode, author)).encode()).hexdigest()
+        if st.button("보고서 만들기", type="primary"):
+            with st.spinner("단계별 결과를 모으고 해석을 작성하는 중입니다..."):
+                month = None
+                if inc_month and has_month:
+                    try:
+                        month = rpt.month_facts({**T, **D}, read_bytes(st.session_state["month_bytes"], st.session_state["month_name"]), C, cfg["cap_pct"], K_month)
+                    except Exception as e:
+                        st.warning(f"이번 달 파일로는 명단 요약을 만들 수 없어 빼고 만들었습니다. {e}")
+                doc = rpt.build(T, D, C, cfg, setup, st.session_state["train_name"], lambda v: money_fmt().format(conv(v)), U,
+                                month=month, month_name=st.session_state.get("month_name", ""), author=author.strip())
+                text, status, kind = rpt.rule_text(doc), "기본 해석(규칙으로 만든 문장)으로 만들었습니다.", "rule"
+                if mode.startswith("AI"):
+                    if not use_key:
+                        status, kind = "Gemini 키가 없어 기본 해석으로 만들었습니다. 키를 넣으면 AI 해석으로 바뀝니다.", "nokey"
+                    else:
+                        try:
+                            text, status = rpt.gemini_text(doc, use_key, model_name)
+                            kind = "ai"
+                        except rpt.GeminiError as e:
+                            status, kind = f"{e} 대신 기본 해석으로 보고서를 만들었습니다.", "fail"
+                        except Exception as e:
+                            status, kind = f"Gemini 해석을 만들지 못했습니다({type(e).__name__}). 대신 기본 해석으로 보고서를 만들었습니다.", "fail"
+                html_doc = rpt.to_html(doc, text)
+                pdf_doc = None
+                if rpt.pdf_ready():
+                    try:
+                        pdf_doc = rpt.to_pdf(doc, text)
+                    except Exception:
+                        pdf_doc = None
+                st.session_state["report"] = dict(key=rep_key, html=html_doc, pdf=pdf_doc, text=text, status=status, kind=kind, made=doc["made_at"])
+
+        rep = st.session_state.get("report")
+        if rep:
+            st.divider()
+            if rep["key"] != rep_key:
+                st.warning("보고서를 만든 뒤에 데이터나 설정이 바뀌었습니다. 아래는 이전 설정의 보고서입니다. '보고서 만들기'를 다시 눌러 주세요.")
+            {"ai": st.success, "rule": st.info, "nokey": st.info, "fail": st.warning}[rep["kind"]](f"**{rep['made']} 작성** · {rep['status']}")
+            stamp = rep["made"][:10].replace(".", "")
+            d1, d2, d3 = st.columns([1, 1, 1.6])
+            d1.download_button("보고서 내려받기 (HTML)", rep["html"].encode("utf-8"), f"연체예방_분석보고서_{stamp}.html", "text/html", type="primary", width="stretch", on_click="ignore")
+            if rep["pdf"]:
+                d2.download_button("보고서 내려받기 (PDF)", rep["pdf"], f"연체예방_분석보고서_{stamp}.pdf", "application/pdf", width="stretch", on_click="ignore")
+            d3.caption("HTML 파일은 인터넷 브라우저로 열립니다. 화면과 같은 모양이며, 파일 안의 'PDF로 저장(인쇄)' 버튼으로 인쇄할 수 있습니다." + (" PDF는 바로 인쇄하거나 메일로 보내기 좋습니다." if rep["pdf"] else ""))
+            st.markdown("#### 핵심 요약 " + ("(AI 해석)" if rep["kind"] == "ai" else "(기본 해석)"))
+            st.markdown(f"<div class='bar' style='text-align:left'>{rpt.esc(rep['text']['headline']).replace('$', '&#36;')}</div>", unsafe_allow_html=True)
+            st.markdown(esc("\n".join(f"- {s_}" for s_ in rep["text"]["summary"])))
+            st.markdown("#### 보고서 미리 보기")
+            st.iframe(rep["html"], height=900)             # 보고서의 모든 글자는 report.py에서 HTML 특수문자를 바꿔 넣었음
