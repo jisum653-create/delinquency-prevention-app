@@ -968,7 +968,9 @@ def make_prompt(doc: dict) -> str:
         "12. summary의 한 문장과 sections의 model에서는 [모형 비교]의 세 모형(로지스틱 회귀, 의사결정나무, 신경망) 이름을 모두 적어 평가용 AUC와 검증용 예상 절감액을 짧게 비교한 다음, 최종 모형과 선택 이유를 말합니다. "
         "선택 이유는 [최종 모형 선택 이유]에 적힌 내용만 씁니다. 최종 모형이 아닌 모형을 더 낫다고 평가하지 않습니다.\n"
         "13. sections의 각 해석은 그 단계의 표와 그래프에서 나온 결과가 이 데이터에서 무엇을 뜻하는지 풀어 씁니다. 용어의 뜻이나 그래프 보는 방법은 따로 적혀 있으므로 되풀이하지 않습니다.\n"
-        "14. 아래 JSON 형식으로만 답합니다. 다른 글은 붙이지 않습니다.\n\n"
+        "14. 표의 칸 이름과 값을 그대로 이어 붙이지 말고 자연스러운 문장으로 씁니다. 한 부분 안에서 같은 숫자를 두 번 말하지 않습니다. "
+        "값을 채운 고객이 0명이면 결측치를 '채웠다'고 쓰지 말고 빈칸이 없어 채운 값이 없다고 씁니다. 이번 달 파일의 고객 수를 '명단 인원'이라고 부르지 않습니다.\n"
+        "15. 아래 JSON 형식으로만 답합니다. 다른 글은 붙이지 않습니다.\n\n"
         "[답 형식]\n"
         '{"headline": "가장 중요한 결론 한 문장",\n'
         ' "summary": ["핵심 요약 문장 3~4개"],\n'
@@ -1169,6 +1171,13 @@ def check_sentence(sent: str, units: dict, doc: dict) -> str | None:
     chosen = doc["v"]["chosen"]
     if ("최종" in sent or "골랐" in sent or "선택" in sent) and not any(mn in sent for mn in _MODELS if mn in chosen) and any(mn in sent for mn in _MODELS if mn not in chosen):
         return "최종 모형이 다름"
+    if doc["v"].get("filled", 1) == 0 and re.search(r"결측|빈칸|비어", sent) and re.search(r"채웠|채워 넣|대체했|메웠", sent) and not re.search(r"없|않|0\s*명|0\s*칸", sent):
+        return "빈칸이 없는데 채웠다고 함"                     # 채우는 방법만 정했고 실제로 채운 값은 없음
+    if " / " in sent or re.search(r"명단\s*[\d,]+\s*명\s*중", sent):
+        return "표와 다른 표현"                               # 표의 칸을 그대로 이어 붙였거나, 올린 파일 인원을 명단 인원처럼 씀
+    cnt = re.findall(r"(?<![\d,.])(\d[\d,]{2,})\s*명", sent)
+    if len(cnt) != len(set(cnt)) and "," not in re.sub(r"\d[\d,]*", "", sent) and not re.search(r"각각|모두|똑같|같은|와 |과 ", sent):
+        return "같은 인원을 되풀이"                           # 'N명을 … N명으로' 같은 겹말
     return None
 
 
@@ -1196,13 +1205,17 @@ def parse_ai(raw: str, doc: dict) -> tuple[dict, list]:
         raw_parts[f"actions/{i}"] = x
     parts, dropped = {}, []
     for name, txt in raw_parts.items():
-        keep = []
+        keep, seen = [], set()
         for sent in _split(txt):
+            sent = re.sub(r"(?<=[%명개배원$\d])(이고|이며)(?=[가-힣])", r"\1 ", sent)      # '50.60%이고지금' 같은 붙여 쓰기 바로잡기
             why = check_sentence(sent, units, doc)
+            nums = {_norm(n) for n, _ in _NUM_UNIT.findall(sent) if sum(ch.isdigit() for ch in n) >= 4}
+            if not why and len(nums) >= 2 and nums <= seen:
+                why = "앞 문장의 숫자만 되풀이"                 # 같은 부분에서 이미 말한 숫자만 다시 늘어놓은 문장
             if why:
                 dropped.append((name, why, sent))
             else:
-                keep.append(sent)
+                keep.append(sent); seen |= nums
         parts[name] = keep
     return parts, dropped
 
