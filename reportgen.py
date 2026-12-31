@@ -1589,8 +1589,9 @@ table.kv td:first-child{color:#5d6b79;width:44%}table.kv td:last-child{font-weig
 .foot ul{margin:4px 0 0;padding-left:16px}.foot b{color:#16324a}
 svg text{font-family:inherit}
 section{break-inside:avoid}
+section.stepsec{margin-top:44px;padding-top:22px;border-top:1px solid #d3e3f2}section.stepsec>h2{margin-top:0}
 @page{size:A4;margin:11mm}
-@media print{body{background:#fff;font-size:11px}.page{margin:0;border:0;max-width:none}.btn{display:none}.kpi .v{font-size:14px}h2{margin-top:14px}}
+@media print{body{background:#fff;font-size:11px}.page{margin:0;border:0;max-width:none}.btn{display:none}.kpi .v{font-size:14px}h2{margin-top:14px}section.stepsec{margin-top:26px;padding-top:16px}}
 @media (max-width:760px){.kpis{grid-template-columns:repeat(2,1fr)}.two,.grid,.act,.rs,.pair{grid-template-columns:1fr}.top{flex-direction:column}.meta{text-align:left}}
 """
 
@@ -1684,13 +1685,13 @@ def to_html(doc: dict, text: dict) -> str:
     for s in doc["sections"]:
         blocks = "".join(_html_block(b) for b in s["blocks"])
         read = f"<div class='read'><b>읽는 법</b>{esc(s['read'])}</div>" if s.get("read") else ""
-        secs += (f"<section style='break-inside:auto'><h2><span class='no'>{esc(s['no'])}</span>{esc(s['title'])}<span class='en'>{esc(s['en'])}</span><span class='step'>{esc(s['step'])}</span></h2>"
+        secs += (f"<section class='stepsec' style='break-inside:auto'><h2><span class='no'>{esc(s['no'])}</span>{esc(s['title'])}<span class='en'>{esc(s['en'])}</span><span class='step'>{esc(s['step'])}</span></h2>"
                  + (f"<div class='grid'>{blocks}</div>" if blocks else "")
                  + f"<div class='pair{'' if read else ' one'}'>{read}<div class='cmt'><b>해석</b>{esc(text['sections'].get(s['id'], ''))}</div></div></section>")
     acts = "".join(f"<div><i>{i + 1}</i>{esc(a)}</div>" for i, a in enumerate(text["actions"]))
     apx = ""
     if doc.get("appendix"):
-        apx = ("<section style='break-inside:auto'><h2><span class='no'>B</span>부록: 전체 표<span class='en'>Appendix</span><span class='step'>본문에 싣지 않은 단계별 표 전체</span></h2>"
+        apx = ("<section class='stepsec' style='break-inside:auto'><h2><span class='no'>B</span>부록: 전체 표<span class='en'>Appendix</span><span class='step'>본문에 싣지 않은 단계별 표 전체</span></h2>"
                "<div class='grid apx'>" + "".join(_html_block(b) for b in doc["appendix"]) + "</div></section>")
     author = f"<br>작성 {esc(doc['author'])}" if doc.get("author") else ""
     return f"""<!DOCTYPE html>
@@ -1829,8 +1830,12 @@ def to_pdf(doc: dict, text: dict) -> bytes:
         pdf.set_xy(x + 2, y0 + 13.5); pdf.cell(tw - 4, 3.5, c)
     pdf.set_xy(L, y0 + 23)
 
-    def h2(no, title, en, step=""):
-        need(16)
+    def h2(no, title, en, step="", gap=False):
+        need(34 if gap else 16)
+        if gap and pdf.get_y() > pdf.t_margin + 12:           # 단계 제목은 앞 단계 내용과 띄우고 가는 선으로 구분(쪽 맨 위에서는 생략)
+            y0 = pdf.get_y() + 7
+            pdf.set_draw_color(*_rgb("#d3e3f2")); pdf.set_line_width(0.25); pdf.line(L, y0, L + W, y0)
+            pdf.set_y(y0 + 5)
         y = pdf.get_y() + 1.5
         pdf.set_fill_color(*_rgb(INK)); pdf.rect(L, y, 8, 5.2, style="F", round_corners=True, corner_radius=0.8)
         pdf.set_xy(L, y); font("B", 7.5, "#ffffff"); pdf.cell(8, 5.2, no, align="C")
@@ -2008,8 +2013,8 @@ def to_pdf(doc: dict, text: dict) -> bytes:
                 else b0["H"] * plot_w(b0) / b0["W"] + 10 if b0["type"] == "plot" else 14)
 
     for s in doc["sections"]:
-        need(16 + (first_h(s["blocks"][0]) if s["blocks"] else 30))   # 단계 제목만 쪽 끝에 남지 않게, 첫 블록이 들어갈 자리까지 확인
-        h2(s["no"], s["title"], s["en"], s["step"])
+        need(28 + (first_h(s["blocks"][0]) if s["blocks"] else 30))   # 단계 제목만 쪽 끝에 남지 않게, 첫 블록이 들어갈 자리까지 확인
+        h2(s["no"], s["title"], s["en"], s["step"], gap=True)
         for b in s["blocks"]:
             if b.get("title"):
                 rows_h = ((len(b["rows"]) + 1) * 6.2 + 3 if b["type"] == "table" and len(b["rows"]) <= 12 else b["H"] * plot_w(b) / b["W"] + 3 if b["type"] == "plot"
@@ -2062,7 +2067,7 @@ def to_pdf(doc: dict, text: dict) -> bytes:
         pdf.set_y(y + hh + 1.2)
     if doc.get("appendix"):
         pdf.add_page()
-        h2("B", "부록: 전체 표", "Appendix", "본문에 싣지 않은 단계별 표 전체")
+        h2("B", "부록: 전체 표", "Appendix", "본문에 싣지 않은 단계별 표 전체", gap=True)
         for b in doc["appendix"]:
             need(26); block_title(b["title"]); table(b)
     return bytes(pdf.output())
