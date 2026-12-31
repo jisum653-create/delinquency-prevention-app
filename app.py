@@ -20,6 +20,7 @@
 """
 import base64
 import hashlib
+import importlib
 import io
 import os
 import warnings
@@ -32,6 +33,22 @@ from sklearn.metrics import roc_auc_score, roc_curve
 
 import engine as core
 import reportgen as rpt
+
+
+def _fresh(mod):
+    """배포 서버는 코드를 새로 받아도 한 번 읽은 모듈(engine, reportgen)을 기억하고 있다.
+    파일이 바뀐 것을 수정 시각으로 알아채고 다시 읽어, 화면(app.py)과 모듈이 서로 다른 판이 되지 않게 한다."""
+    try:
+        mtime = os.path.getmtime(mod.__file__)
+        if getattr(mod, "_loaded_mtime", None) != mtime:
+            mod = importlib.reload(mod)
+            mod._loaded_mtime = mtime
+    except Exception:
+        pass
+    return mod
+
+
+core, rpt = _fresh(core), _fresh(rpt)
 
 warnings.filterwarnings("ignore")
 HERE = os.path.dirname(os.path.abspath(__file__))
