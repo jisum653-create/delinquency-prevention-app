@@ -519,7 +519,8 @@ def build(T: dict, D: dict, C: dict, cfg: dict, setup: dict, data_name: str, mon
 
     # ── 03 전처리·변수·가정 ──
     enc_txt = "상환상태: 0 이하 코드를 '연체 없음'으로 묶어 연체 개월 수로 넣음(순서형)" + (f" · {', '.join(onehot)}: 원-핫 인코딩" if onehot else "")
-    prep_rows = [["결측치", "금액은 학습용 중앙값, 상환상태는 학습용 최빈값으로 채움", f"값을 채운 고객 {num(filled)}명, 정보 부족 {num(len(T['lack']))}명 분리"],
+    prep_rows = [["결측치", "금액은 학습용 중앙값, 상환상태는 학습용 최빈값으로 채움" if filled else "빈칸이 있으면 금액은 학습용 중앙값, 상환상태는 학습용 최빈값으로 채우는 규칙",
+                  f"값을 채운 고객 {num(filled)}명, 정보 부족 {num(len(T['lack']))}명 분리" if filled or len(T["lack"]) else "이 데이터에는 빈칸이 없어 채운 값이 없음 (정보 부족으로 분리한 고객 0명)"],
                  ["이상치", "상환 비율이 1을 넘으면 1로 맞춤. 금액은 실제 값이라 그대로 둠", f"처리 전 최댓값 {v['ratio_max']:,.2f}배, 1배 초과 {num(v['ratio_over'])}명"],
                  ["수치형 변환", "파생 변수를 만들고 표준화(평균 0, 표준편차 1)", f"모형에 들어가는 열 {num(len(T['columns']))}개"],
                  ["인코딩", "범주형 변수 → 숫자 변환, 그룹화", enc_txt],
@@ -1169,7 +1170,7 @@ def check_sentence(sent: str, units: dict, doc: dict) -> str | None:
     chosen = doc["v"]["chosen"]
     if ("최종" in sent or "골랐" in sent or "선택" in sent) and not any(mn in sent for mn in _MODELS if mn in chosen) and any(mn in sent for mn in _MODELS if mn not in chosen):
         return "최종 모형이 다름"
-    if doc["v"].get("filled", 1) == 0 and re.search(r"결측|빈칸|비어", sent) and re.search(r"채웠|채워 넣|대체했|메웠", sent) and not re.search(r"없|않|0\s*명|0\s*칸", sent):
+    if doc["v"].get("filled", 1) == 0 and re.search(r"결측|빈칸|비어", sent) and re.search(r"채웠|채워 넣었|대체했|메웠", sent):
         return "빈칸이 없는데 채웠다고 함"                     # 채우는 방법만 정했고 실제로 채운 값은 없음
     if " / " in sent or re.search(r"명단\s*[\d,]+\s*명\s*중", sent):
         return "표와 다른 표현"                               # 표의 칸을 그대로 이어 붙였거나, 올린 파일 인원을 명단 인원처럼 씀
