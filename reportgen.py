@@ -305,7 +305,7 @@ def build(T: dict, D: dict, C: dict, cfg: dict, setup: dict, data_name: str, mon
         psi_rows = [[str(r["변수"]), f"{float(r['PSI']):.2f}", str(r["판정"])] for _, r in month["psi"].head(5).iterrows()]
         top_rows = [[num(r["rank"]), str(r["id"]), r["stage"], pct(r["p"]), money(r["bill"]), money(r["gain"]), r["why"]] for r in month["rows"]]
         sec.append(dict(id="month", no="06", title="이번 달 관리 명단", en="Action List", step=f"6단계 이번 달 관리 명단 · {month_name}", blocks=[
-            dict(type="kv", title="이번 달 연락 계획", rows=[("확률을 계산한 고객", f"{num(month['n'])}명 (정보 부족 {num(month['lack'])}명 제외)"), ("문자·앱 알림 대상", f"{num(month['sms'])}명 (그중 지금 연체가 아닌 고객 {num(month['sms_ok'])}명)"),
+            dict(type="kv", title="이번 달 연락 계획", rows=[("확률을 계산한 고객", f"{num(month['n'])}명 (올린 파일 {num(month['n'] + month['lack'])}명 중 정보 부족 {num(month['lack'])}명 제외)" if month["lack"] else f"{num(month['n'])}명 (정보 부족으로 뺀 고객 없음)"), ("문자·앱 알림 대상", f"{num(month['sms'])}명 (그중 지금 연체가 아닌 고객 {num(month['sms_ok'])}명)"),
                                                        ("담당자 개별 안내 대상", f"{num(month['call'])}명 (한도 {num(month['K'])}명)"), ("기대 절감액", m(month["saving"])),
                                                        ("현재 방식의 기대 절감액", m(month["cur_saving"])), ("분포 변화 판정", f"{month['verdict']} ({month['worst']} PSI {month['worst_psi']:.2f})")]),
             dict(type="hbar", title=f"연락 단계별 인원 (이번 달 {num(month['n'])}명)", unit="명", color=BLUE,
