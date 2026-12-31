@@ -450,50 +450,68 @@ def _err(e: urllib.error.HTTPError) -> tuple[int, str]:
     return e.code, msg
 
 
-def _other_models(base: str, key: str, timeout: int, tried: list[str]) -> list[str]:
-    """쓸 수 있는 모델 목록에서 글 생성용 가벼운(flash) 모델을 고른다. 최신 순, 'lite'는 뒤로."""
+FALLBACK_MODELS = ("gemini-3.5-flash-lite", "gemini-3.6-flash", "gemini-3.1-flash-lite")   # 2026.11 공식 모델 목록의 안정 버전(빠른 순)
+
+
+def _other_models(base: str, key: str, timeout: float, tried: list[str]) -> list[str]:
+    """첫 모델이 안 될 때 넘어갈 모델. 알려진 가벼운 모델을 먼저, 그다음 모델 목록에서 찾은 flash 모델.
+    모델 목록을 받을 수 있으면 그 안에 있는 것만 남긴다."""
     try:
         names = [mm["name"].split("/")[-1] for mm in _post(f"{base}/models?pageSize=200", key, None, timeout).get("models", [])
                  if "generateContent" in mm.get("supportedGenerationMethods", [])]
     except Exception:
-        return []
-    skip = ("image", "tts", "audio", "live", "embedding", "vision", "exp", "thinking", "robotics", "computer", "preview")
+        return [m for m in FALLBACK_MODELS if m not in tried]
+    skip = ("image", "tts", "audio", "live", "embedding", "vision", "exp", "thinking", "robotics", "computer", "preview", "omni", "latest")
     cand = [n for n in names if n.startswith("gemini") and "flash" in n and not any(x in n for x in skip) and n not in tried]
-    return sorted([n for n in cand if "lite" not in n], reverse=True) + sorted([n for n in cand if "lite" in n], reverse=True)
+    known = [m for m in FALLBACK_MODELS if m in cand]
+    rest = [n for n in cand if n not in known]
+    return known + sorted([n for n in rest if "lite" not in n], reverse=True) + sorted([n for n in rest if "lite" in n], reverse=True)
 
 
-def call_gemini(prompt: str, key: str, model: str = GEMINI_MODEL, timeout: int = 45, base: str = GEMINI_URL,
-                log: list | None = None, waits: tuple = (2, 5), budget: float = 100.0) -> tuple[str, str]:
+def _bodies(prompt: str, model: str, as_json: bool = True) -> list[dict]:
+    """요청 본문 후보. 앞의 것이 거절(400)되면 다음 것으로 다시 보낸다.
+    flash 모델은 기본으로 '생각'을 길게 해서 답이 늦다 → 생각 수준을 낮춤(low). lite 모델은 기본이 가장 낮아 그대로 둔다."""
+    contents = [{"role": "user", "parts": [{"text": prompt}]}]
+    cfg = {"temperature": 0, **({"responseMimeType": "application/json"} if as_json else {})}
+    out = [{"contents": contents, "generationConfig": cfg}, {"contents": contents}]
+    if "lite" not in model:
+        out.insert(0, {"contents": contents, "generationConfig": {**cfg, "thinkingConfig": {"thinkingLevel": "low"}}})
+    return out
+
+
+def call_gemini(prompt: str, key: str, model: str = GEMINI_MODEL, timeout: int = 35, base: str = GEMINI_URL,
+                log: list | None = None, waits: tuple = (2,), budget: float = 65.0, as_json: bool = True) -> tuple[str, str]:
     """Gemini에 물어보고 (답 글, 실제로 쓴 모델 이름)을 돌려준다. 실패하면 GeminiError.
-    서버가 혼잡하다고 답하면(500·502·503·504) 잠깐 기다렸다가 다시 묻고, 그래도 안 되면 다른 모델로 넘어간다.
-    log에는 (모델, 결과)가 차례로 쌓인다(점검용)."""
+    서버가 혼잡하다고 답하면(500·502·503·504) 잠깐 기다렸다가 한 번 더 묻고, 그래도 안 되거나 답이 늦으면 더 가벼운 모델로 넘어간다.
+    전체 시간이 budget(초)을 넘지 않게 한다. log에는 (모델, 결과와 걸린 시간)이 차례로 쌓인다(점검용)."""
     log = [] if log is None else log
     t_end = time.time() + budget
-    contents = [{"role": "user", "parts": [{"text": prompt}]}]
-    bodies = [{"contents": contents, "generationConfig": {"temperature": 0, "responseMimeType": "application/json"}}, {"contents": contents}]
     models, listed, last = [model], False, "Gemini 요청이 실패했습니다."
     i = 0
     while i < len(models) and i < 4:
         m, b, tries = models[i], 0, 0
+        bodies = _bodies(prompt, m, as_json)
         while True:
-            if time.time() > t_end:
+            left = t_end - time.time()
+            if left < 3:
                 raise GeminiError("Gemini 응답이 너무 늦어 중단했습니다.")
+            t0 = time.time()
             try:
-                res = _post(f"{base}/models/{m}:generateContent", key, bodies[b], timeout)
+                res = _post(f"{base}/models/{m}:generateContent", key, bodies[b], min(timeout, left))
                 parts = (res.get("candidates") or [{}])[0].get("content", {}).get("parts", [])
                 text = "".join(p.get("text", "") for p in parts if not p.get("thought"))
                 if text.strip():
-                    log.append((m, "ok"))
+                    log.append((m, f"ok {time.time() - t0:.0f}초"))
                     return text, m
-                log.append((m, "empty")); last = "Gemini가 빈 답을 돌려주었습니다."
+                log.append((m, f"empty {time.time() - t0:.0f}초")); last = "Gemini가 빈 답을 돌려주었습니다."
                 break
             except urllib.error.HTTPError as e:
                 code, msg = _err(e)
-                log.append((m, code))
+                log.append((m, f"{code} {time.time() - t0:.0f}초"))
                 if "API key" in msg or code in (401, 403):
                     raise GeminiError("Gemini 키가 맞지 않거나 사용 권한이 없습니다. 키를 다시 확인해 주세요.")
-                if code == 400 and b == 0:
-                    b = 1                                 # 설정 항목을 받지 않는 경우 → 기본 요청으로 다시
+                if code == 400 and b < len(bodies) - 1:
+                    b += 1                                # 설정 항목을 받지 않는 경우 → 더 단순한 요청으로 다시
                     continue
                 if code in (500, 502, 503, 504) and tries < len(waits):
                     time.sleep(waits[tries]); tries += 1  # 서버 혼잡 → 잠깐 기다렸다가 다시
@@ -501,17 +519,31 @@ def call_gemini(prompt: str, key: str, model: str = GEMINI_MODEL, timeout: int =
                 last = {404: f"Gemini 모델 '{m}'을(를) 쓸 수 없습니다.", 429: "Gemini 사용 한도를 넘었습니다. 잠시 뒤 다시 시도해 주세요."}.get(code, f"Gemini 요청이 실패했습니다 (오류 {code}).")
                 break                                     # 이 모델로는 안 됨 → 다른 모델로
             except Exception as e:
-                log.append((m, type(e).__name__))
-                if tries < 1:
-                    time.sleep(waits[0] if waits else 0); tries += 1
-                    continue
+                log.append((m, f"{type(e).__name__} {time.time() - t0:.0f}초"))
                 last = f"Gemini에 연결하지 못했습니다 ({type(e).__name__})."
-                break
+                break                                     # 답이 늦거나 연결이 끊김 → 같은 모델을 다시 기다리지 않고 다른 모델로
         if not listed:
-            models += _other_models(base, key, min(timeout, 20), models)[:3]
+            models += _other_models(base, key, max(3, min(10, t_end - time.time())), models)[:3]
             listed = True
         i += 1
     raise GeminiError(last)
+
+
+def ping_models(key: str, model: str = GEMINI_MODEL, base: str = GEMINI_URL, timeout: int = 20) -> list[tuple]:
+    """점검용: 아주 짧은 질문을 모델마다 한 번씩 보내 (모델, 결과, 걸린 초, 서버가 준 설명)을 돌려준다. 고객 자료는 보내지 않는다."""
+    out = []
+    for m in [model] + [x for x in FALLBACK_MODELS if x != model]:
+        t0 = time.time()
+        try:
+            res = _post(f"{base}/models/{m}:generateContent", key, _bodies("한 단어로만 답하세요: 하늘의 색은?", m, as_json=False)[0], timeout)
+            parts = (res.get("candidates") or [{}])[0].get("content", {}).get("parts", [])
+            out.append((m, "ok", round(time.time() - t0, 1), "".join(p.get("text", "") for p in parts if not p.get("thought")).strip()[:40]))
+        except urllib.error.HTTPError as e:
+            code, msg = _err(e)
+            out.append((m, str(code), round(time.time() - t0, 1), "키 문제" if "API key" in msg else msg[:160]))
+        except Exception as e:
+            out.append((m, type(e).__name__, round(time.time() - t0, 1), ""))
+    return out
 
 
 _NUM = re.compile(r"\d[\d,]*(?:\.\d+)?")
@@ -630,7 +662,7 @@ def verify_ai(parts: dict, doc: dict, key: str, model: str, base: str = GEMINI_U
     flat = [(name, i) for name, lst in parts.items() for i in range(len(lst))]
     if not flat:
         return parts, []
-    raw, _ = call_gemini(verify_prompt(doc, [parts[n][i] for n, i in flat]), key, model, base=base, log=log, waits=(2,), budget=60.0)
+    raw, _ = call_gemini(verify_prompt(doc, [parts[n][i] for n, i in flat]), key, model, base=base, log=log, waits=(2,), budget=30.0)
     a, b = raw.find("{"), raw.rfind("}")
     try:
         bad = json.loads(raw[a:b + 1]).get("bad", []) if a >= 0 and b > a else None

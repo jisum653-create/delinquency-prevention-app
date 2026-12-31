@@ -535,6 +535,13 @@ def reset_recommended():
 
 
 DIAG = st.query_params.get("diag") == "1"        # 관리자 점검용(주소 끝에 ?diag=1). 평소 화면에는 해석 문장을 만든 과정이 드러나지 않는다
+if DIAG:                                           # 점검용 연결 시험: 아주 짧은 질문만 보냄(고객 자료 없음). 키는 화면에 보이지 않음
+    with st.sidebar.expander("점검 · 연결 시험"):
+        if st.button("연결 시험", key="diag_ping"):
+            k_, m_ = gemini_secret()
+            st.session_state["diag_ping_out"] = rpt.ping_models(k_, m_) if k_ else [("-", "키 없음", 0, "")]
+        for m_, r_, sec_, msg_ in st.session_state.get("diag_ping_out", []):
+            st.write(esc(f"점검 {m_}: {r_} · {sec_}초 · {msg_}"))
 
 
 def report_key(inc_month: bool, author: str, appendix: bool) -> str:
