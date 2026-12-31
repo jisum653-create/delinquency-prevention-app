@@ -89,7 +89,13 @@ def strategy_facts(T: dict, D: dict, C: dict, cap_pct: float, krw_per_unit: floa
         a = core.realized_saving(y_te, e_te, *core.current_plan(pay0, e_te, K), c2)["예상 절감액"]
         b = core.realized_saving(y_te, e_te, *core.make_plan(p_te, e_te, c2, K), c2)["예상 절감액"]
         sens.append((nm, a, b, b - a))
-    return dict(fine=fine, avg_fn=avg_fn, fp_cost=fp_cost, ratio=(avg_fn / fp_cost if fp_cost > 0 else float("inf")),
+    cap = []
+    for pc in sorted({1.0, 2.0, 3.0, 5.0, 8.0, 10.0, 15.0} | {float(cap_pct)}):
+        kk = max(1, int(round(len(y_te) * pc / 100)))
+        a = core.realized_saving(y_te, e_te, *core.current_plan(pay0, e_te, kk), C)["예상 절감액"]
+        b = core.realized_saving(y_te, e_te, *core.make_plan(p_te, e_te, C, kk), C)["예상 절감액"]
+        cap.append((pc, kk, a, b, b - a, abs(pc - float(cap_pct)) < 1e-9))
+    return dict(cap=cap, fine=fine, avg_fn=avg_fn, fp_cost=fp_cost, ratio=(avg_fn / fp_cost if fp_cost > 0 else float("inf")),
                 cut=D["cut"], n_cut=int((p_va >= D["cut"]).sum()), n_va=len(p_va), K=K, n_te=len(y_te), n_te_pos=int(y_te.sum()),
                 base_loss=core.baseline_loss(y_te, e_te, C), cur=r_cur, new=r_new, cur_sms=r_cur_s["예상 절감액"], new_sms=r_new_s["예상 절감액"],
                 diff=r_new["예상 절감액"] - r_cur["예상 절감액"], sens=sens, n_win=sum(1 for s in sens if s[3] > 0))
@@ -161,6 +167,8 @@ def build(T: dict, D: dict, C: dict, cfg: dict, setup: dict, data_name: str, mon
     ft = core.final_table(T, D)
     te_row = perf[(perf["모형"] == core.MODEL_NAMES[D["chosen"]]) & (perf["데이터"] == "평가용(Test)")].iloc[0]
     coef = pd.Series(best["logit"]["_est"].coef_[0], index=T["columns"]).sort_values(key=abs, ascending=False).head(5)
+    ft_te = ft[ft["데이터"] == "평가용(Test)"]
+    cm50 = ft_te.iloc[0]                                  # 평가용, cut-off 0.50의 혼동행렬
 
     # 5단계: 전략
     S = strategy_facts(T, D, C, cfg["cap_pct"], cfg["krw_per_unit"])
@@ -175,7 +183,8 @@ def build(T: dict, D: dict, C: dict, cfg: dict, setup: dict, data_name: str, mon
              n_feat=len(setup["features"]), is_rec=is_rec, demog=demog, onehot=onehot, n_cols=len(T["columns"]),
              ratio_max=float(ratio_raw.max()) if ratio_raw.notna().any() else 0.0, ratio_over=int((ratio_raw > 1).sum()), vif_max=float(vif.max()), vif_var=core.kor(vif.idxmax()),
              chosen=chosen_name, chosen_set=best[D["chosen"]]["설정"], why=D["why"], auc_te=auc_te, te_auc=float(te_row["AUC"]), te_recall=float(te_row["민감도(재현율)"]),
-             te_acc=float(te_row["정확도"]), cut=D["cut"], S=S, up=up, up_txt=up_txt, month=month, month_name=month_name, m=m, corr=corr, coef=coef)
+             te_acc=float(te_row["정확도"]), cut=D["cut"], S=S, up=up, up_txt=up_txt, month=month, month_name=month_name, m=m, corr=corr, coef=coef,
+             cm_tp=int(cm50["TP"]), cm_fn=int(cm50["FN"]), cm_fp=int(cm50["FP"]), cm_tn=int(cm50["TN"]))
 
     sec = []
     # ── 01 데이터 ──
@@ -185,19 +194,32 @@ def build(T: dict, D: dict, C: dict, cfg: dict, setup: dict, data_name: str, mon
         dict(type="kv", title="올린 데이터", rows=[("파일", data_name), ("분석한 고객", f"{num(n_used)}명"), ("다음 달 연체 고객", f"{num(n_pos)}명 ({pct(rate)})"),
                                                 ("비어 있던 칸", f"{num(n_blank)}칸 (값을 채운 고객 {num(filled)}명)"), ("정보 부족으로 분리한 고객", f"{num(len(T['lack']))}명"),
                                                 ("정답 열", str(T["target"]))]),
-        dict(type="table", title=f"데이터 분할 (학습 : 검증 : 평가 = {split_txt}, 층화 추출)", head=["세트", "역할", "고객 수", "연체 고객", "연체율"], rows=sp_rows, align="llrrr")]))
+        dict(type="table", title=f"데이터 분할 (학습 : 검증 : 평가 = {split_txt}, 층화 추출)", head=["세트", "역할", "고객 수", "연체 고객", "연체율"], rows=sp_rows, align="llrrr"),
+        dict(type="hbar", title="세트별 다음 달 연체율", unit="%", color=BLUE, ai=False,
+             items=[(nm, float(yy.mean()) * 100, f"{pct(yy.mean())} · {num(len(yy))}명") for nm, _, yy in
+                    [("학습용(Train)", 0, T["y_tr"]), ("검증용(Valid)", 0, T["y_va"]), ("평가용(Test)", 0, T["y_te"])]],
+             ref=(rate * 100, f"전체 {pct(rate)}")),
+        dict(type="note", title="읽는 법", wide=False,
+             text="세 세트의 연체율이 전체 연체율과 비슷하면 층화 추출로 고르게 나뉜 것입니다. 학습용으로 모형을 만들고, 검증용으로 모형과 기준을 고르고, 평가용은 마지막에 한 번만 확인합니다. "
+                  "연체 고객의 비중이 작으면 정확도만으로는 모형을 판단하기 어렵습니다.")]))
 
     # ── 02 탐색 ──
+    corr_top = corr[[c_ for c_ in corr.index if c_ not in core.NOMINAL]].dropna().head(8)     # 순서가 없는 코드(성별 등)는 상관계수의 뜻이 없어 뺌
     seg_rows = [[r["고객군"], num(r["고객 수"]), pct(r["연체율"]), f"{r['지금 정상인 고객 평균 대비']:,.2f}배"] for _, r in seg.iterrows()]
     sec.append(dict(id="explore", no="02", title="데이터 탐색", en="Exploration", step="2단계 데이터 탐색 (학습용만 사용)", blocks=[
         dict(type="hbar", title="최근 달 연체 개월별 다음 달 연체율", unit="%", color=BLUE,
              items=[(f"{r['구간']}개월" if str(r["구간"]).replace(",", "").isdigit() else f"{r['구간']}", float(r["연체율"]) * 100, f"{pct(r['연체율'])} · {num(r['고객 수'])}명") for _, r in pay0.iterrows()],
              ref=(base * 100, f"학습용 평균 {pct(base)}")),
+        dict(type="hbar", title=f"다음 달 연체와 관련이 큰 변수 {num(len(corr_top))}개 (상관계수, +는 값이 클수록 연체율이 높음)", unit="", color=BLUE,
+             items=[(core.kor(k_), abs(float(c_)), f"{float(c_):+.2f}", BLUE if c_ >= 0 else GRAY) for k_, c_ in corr_top.items()]),
         dict(type="kv", title="지금 연체 여부별 다음 달 연체율 (학습용)", rows=[("지금 연체 중인 고객", f"{num(v['bad_n'])}명 · 연체율 {pct(v['bad_rate'])}"),
                                                                 ("지금 연체가 아닌 고객", f"{num(v['ok_n'])}명 · 연체율 {pct(v['ok_rate'])}"),
                                                                 ("학습용 전체", f"{num(v['n_tr'])}명 · 연체율 {pct(base)}")]),
         dict(type="table", title=f"주목할 고객군: 지금은 연체가 아닌데 연체율이 높은 집단 (지금 정상인 고객 평균 {pct(seg.attrs['ok_rate'])})",
-             head=["고객군", "고객 수", "연체율", "평균 대비"], rows=seg_rows or [["뚜렷한 고객군이 보이지 않음", "-", "-", "-"]], align="lrrr")]))
+             head=["고객군", "고객 수", "연체율", "평균 대비"], rows=seg_rows or [["뚜렷한 고객군이 보이지 않음", "-", "-", "-"]], align="lrrr"),
+        dict(type="note", title="읽는 법",
+             text="막대가 점선(학습용 평균)보다 길면 평균보다 연체율이 높은 집단입니다. 상관계수는 -1에서 1 사이의 값이고, 0에서 멀수록 다음 달 연체와 관련이 큽니다. +는 값이 클수록 연체율이 높고, -는 값이 클수록 연체율이 낮다는 뜻입니다. "
+                  "관련이 있다는 뜻이지 원인이라는 뜻은 아닙니다. 탐색은 학습용 데이터로만 했습니다.")]))
 
     # ── 03 전처리·변수·가정 ──
     enc_txt = "상환상태: 0 이하 코드를 '연체 없음'으로 묶어 연체 개월 수로 넣음(순서형)" + (f" · {', '.join(onehot)}: 원-핫 인코딩" if onehot else "")
@@ -210,10 +232,18 @@ def build(T: dict, D: dict, C: dict, cfg: dict, setup: dict, data_name: str, mon
                  ["문자로 연체를 막는 비율", f"{cfg['sms_eff_pct']:,.1f}%"], ["개별 안내 효과", f"문자의 {cfg['call_mult']:,.1f}배 ({core.call_effect(C):.0%})"],
                  ["정상 고객 안내 시 추가 손해", f"{cfg['false_krw']:,.0f}원"], ["개별 안내 가능 인원", f"고객의 {cfg['cap_pct']:,.1f}%"],
                  ["금액 환산", f"데이터 1단위 = {cfg['krw_per_unit']:,.2f}원"]]
+    vif_top = vif.sort_values(ascending=False).head(6)
+    ov = core.var_overview(T["R_tr"], F, setup["features"])
+    type_rows = [[t_, f"{num(len(g_))}개", f"{num(int((g_['결측 수'] > 0).sum()))}개", ", ".join(str(x_) for x_ in g_["이름"])] for t_, g_ in ov.groupby("유형", sort=False)]
     sec.append(dict(id="prep", no="03", title="전처리, 변수, 가정", en="Preparation", step="3단계 전처리·변수·가정", blocks=[
         dict(type="table", title="전처리 요약 (대체값·평균·표준편차는 학습용에서만 계산)", head=["항목", "처리", "결과"], rows=prep_rows, align="lll", wide=True),
         dict(type="table", title="비용·효과 가정", head=["가정", "값"], rows=cost_rows, align="lr"),
-        dict(type="tags", title=f"모형에 넣은 변수 {num(len(setup['features']))}개", items=[core.kor(c) for c in setup["features"]])]))
+        dict(type="hbar", title=f"변수끼리 겹치는 정도 (VIF가 큰 변수 {num(len(vif_top))}개)", unit="", color=BLUE,
+             items=[(core.kor(k_), float(x_), f"{float(x_):,.2f}") for k_, x_ in vif_top.items()], ref=(10.0, "10 이상이면 겹침이 큼")),
+        dict(type="table", title=f"모형에 넣은 변수 {num(len(setup['features']))}개 (유형별, 결측은 학습용 기준)", head=["유형", "변수 수", "결측이 있는 변수", "변수"], rows=type_rows, align="lrrl", wide=True),
+        dict(type="note", title="읽는 법",
+             text="VIF는 한 변수가 다른 변수들과 얼마나 겹치는지 나타냅니다. 10 이상이면 같은 정보를 담은 변수가 함께 들어간 것이어서 로지스틱 회귀의 계수를 해석하기 어렵습니다. "
+                  "비용·효과 가정은 예상 절감액 계산에 그대로 쓰이므로, 값을 바꾸면 5단계의 금액이 달라집니다.")]))
 
     # ── 04 모형 ──
     model_rows = [[r["모형"], r["선택 설정"], f"{r['검증용 AUC']:.4f}", f"{auc_te[r['key']]:.4f}", money(r["검증용 예상 절감액"]), "최종 선택" if r["key"] == D["chosen"] else ""] for _, r in sm.iterrows()]
@@ -229,30 +259,63 @@ def build(T: dict, D: dict, C: dict, cfg: dict, setup: dict, data_name: str, mon
                 row.append(f"{val:.4f}" if mt == "AUC" else f"{val:.2f}")
         hl_rows.append(row)
     coef_rows = [[core.kor(k), "연체 확률을 올림" if val >= 0 else "연체 확률을 내림", f"{val:+.2f}"] for k, val in coef.items()]
+    perf_rows = [[r["모형"], r["데이터"], f"{r['정확도']:.2f}", f"{r['정밀도']:.2f}", f"{r['민감도(재현율)']:.2f}", f"{r['특이도']:.2f}", f"{r['F1']:.2f}", f"{r['AUC']:.4f}",
+                  "최종 선택" if r["모형"] == core.MODEL_NAMES[D["chosen"]] else ""] for _, r in perf.iterrows()]
+    cm_rows = [[r["cut-off"], f"{num(r['TP'] + r['FN'])}명", f"{num(r['TP'])}명", f"{num(r['FN'])}명", f"{num(r['FP'])}명", f"{num(r['TN'])}명"] for _, r in ft_te.iterrows()]
     sec.append(dict(id="model", no="04", title="모형 학습과 비교", en="Model", step="4단계 모형 학습·비교 (선택은 검증용으로만)", blocks=[
         dict(type="table", title=f"세 모형 비교 (예상 절감액 단위: {unit})", head=["모형", "선택 설정", "검증용 AUC", "평가용 AUC", "검증용 예상 절감액", "선택"], rows=model_rows, align="llrrrl", wide=True, mark=5),
+        dict(type="hbar", title=f"세 모형의 검증용 예상 절감액 (모형을 고른 기준, 단위: {unit})", unit=unit, color=BLUE,
+             items=[(r["모형"], max(float(r["검증용 예상 절감액"]), 0.0), m(r["검증용 예상 절감액"]) + (" · 최종 선택" if r["key"] == D["chosen"] else ""), BLUE if r["key"] == D["chosen"] else GRAY) for _, r in sm.iterrows()]),
+        dict(type="table", title="로지스틱 회귀에서 영향이 큰 변수 5개 (표준화 계수)", head=["변수", "방향", "계수"], rows=coef_rows, align="llr"),
+        dict(type="table", title="세 모형의 학습용·평가용 성과 (cut-off 0.50)", head=["모형", "데이터", "정확도", "정밀도", "재현율(민감도)", "특이도", "F1", "AUC", "선택"], rows=perf_rows, align="llrrrrrrl", wide=True, mark=8, ai=False),
         dict(type="table", title=f"Performance Highlight · 최종 모형 {chosen_name} (cut-off " + " / ".join(cuts) + ")", head=hl_head, rows=hl_rows, align="l" + "r" * (len(hl_head) - 1), wide=True),
-        dict(type="table", title="로지스틱 회귀에서 영향이 큰 변수 5개 (표준화 계수)", head=["변수", "방향", "계수"], rows=coef_rows, align="llr")]))
+        dict(type="table", title=f"최종 모형의 혼동행렬 (평가용 {num(len(T['y_te']))}명)", head=["cut-off", "실제 연체 고객", "찾아낸 연체(TP)", "놓친 연체(FN)", "헛된 안내(FP)", "맞게 넘긴 정상(TN)"], rows=cm_rows, align="lrrrrr", wide=True),
+        dict(type="note", title="읽는 법",
+             text="학습용과 평가용의 값이 비슷하면 모형이 학습용에만 맞춰진 것이 아닙니다. 혼동행렬에서 놓친 연체(FN)는 연체할 고객을 정상으로 본 경우이고, 헛된 안내(FP)는 정상 고객을 연체할 고객으로 본 경우입니다. "
+                  "cut-off를 낮추면 놓친 연체는 줄고 헛된 안내는 늘어납니다. 어느 쪽 실수가 더 비싼지는 5단계에서 비용으로 따집니다.")]))
 
     # ── 05 전략 ──
     strat_rows = [[nm, num(r["문자 인원"]), num(r["개별 안내 인원"]), num(r["개별 안내 중 실제 연체"]), money(r["막은 손실"]), money(r["연락 비용"]), money(r["예상 절감액"])]
                   for nm, r in [("현재 방식", cur), ("제안 방식", new)]]
+    fine = S["fine"]
+    is_cut = lambda r: abs(float(r["cut-off"]) - float(S["cut"])) < 1e-9
+    pick = {0.05, 0.10, 0.20, 0.30, 0.40, 0.50, round(float(S["cut"]), 2)}
+    cut_pick = fine[fine["cut-off"].round(2).isin(pick)]
+    cut_rows = [[f"{float(r['cut-off']):.2f}", f"{num(r['개별 안내 인원'])}명", f"{r['민감도(재현율)']:.2f}", f"{r['특이도']:.2f}", f"{r['정밀도']:.2f}", f"{r['정확도']:.2f}", f"{r['F1']:.2f}",
+                 f"{num(r['놓친 연체(FN)'])}명", f"{num(r['헛된 안내(FP)'])}명", money(r["총 예상 비용"]), "비용 최소" if is_cut(r) else ""] for _, r in cut_pick.iterrows()]
+    cap_rows = [[f"고객의 {pc_:g}%", f"{num(kk_)}명", money(a_), money(b_), money(d_), "지금 설정" if on_ else ""] for pc_, kk_, a_, b_, d_, on_ in S["cap"]]
     sec.append(dict(id="strategy", no="05", title="cut-off와 전략 비교", en="Strategy", step="5단계 cut-off·전략 비교 (평가용)", blocks=[
         dict(type="kv", title="두 가지 실수의 비용 (검증용)", rows=[("놓친 연체 1명의 평균 손해", m(S["avg_fn"])), ("헛된 안내 1명의 손해", m(S["fp_cost"])),
                                                             ("두 실수의 비용 차이", f"{S['ratio']:,.2f}배" if np.isfinite(S["ratio"]) else "-"), ("비용이 가장 낮은 cut-off", f"{S['cut']:.2f}"),
                                                             ("아무 연락도 안 할 때 예상 손실", m(S["base_loss"]))]),
         dict(type="hbar", title=f"예상 절감액 비교 (평가용 {num(S['n_te'])}명, 개별 안내 {num(S['K'])}명 한도)", unit=unit, color=BLUE,
              items=[("현재 방식", max(cur["예상 절감액"], 0), m(cur["예상 절감액"]), GRAY), ("제안 방식", max(new["예상 절감액"], 0), m(new["예상 절감액"]), BLUE)]),
-        dict(type="table", title=f"현재 방식과 제안 방식 (금액 단위: {unit})", head=["방식", "문자 인원", "개별 안내 인원", "안내 중 실제 연체", "막은 손실", "연락 비용", "예상 절감액"], rows=strat_rows, align="lrrrrrr", wide=True)]))
+        dict(type="table", title=f"현재 방식과 제안 방식 (금액 단위: {unit})", head=["방식", "문자 인원", "개별 안내 인원", "안내 중 실제 연체", "막은 손실", "연락 비용", "예상 절감액"], rows=strat_rows, align="lrrrrrr", wide=True),
+        dict(type="table", title=f"cut-off별 지표와 총 예상 비용 (검증용 {num(S['n_va'])}명, 금액 단위: {unit})",
+             head=["cut-off", "개별 안내 인원", "재현율(민감도)", "특이도", "정밀도", "정확도", "F1", "놓친 연체(FN)", "헛된 안내(FP)", "총 예상 비용", "비고"], rows=cut_rows, align="lrrrrrrrrrl", wide=True, mark=10),
+        dict(type="hbar", title=f"cut-off별 총 예상 비용 (검증용, 짧을수록 좋음, 단위: {unit})", unit=unit, color=GRAY, ai=False,
+             items=[(f"cut-off {float(r['cut-off']):.2f}", max(float(r["총 예상 비용"]), 0.0), m(r["총 예상 비용"]) + (" · 비용 최소" if is_cut(r) else ""), BLUE if is_cut(r) else GRAY) for _, r in cut_pick.iterrows()]),
+        dict(type="note", title="읽는 법", wide=False,
+             text="총 예상 비용은 놓친 연체의 손해와 헛된 안내의 비용을 더한 값입니다. cut-off를 낮추면 놓친 연체는 줄고 헛된 안내는 늘어납니다. 이 비용이 가장 낮은 cut-off를 검증용에서 골랐습니다. "
+                  "아래 표는 개별 안내를 맡을 수 있는 인원이 달라질 때 예상 절감액이 어떻게 달라지는지 보여 줍니다. 모든 금액은 가정에 따른 예상값입니다."),
+        dict(type="table", title=f"개별 안내 가능 인원이 달라지면 (평가용, 예상 절감액, 단위: {unit})", head=["개별 안내 한도", "개별 안내 가능 인원", "현재 방식", "제안 방식", "차이", "비고"], rows=cap_rows, align="lrrrrl", wide=True, mark=5)]))
 
     # ── 06 이번 달 명단 ──
     if month:
+        psi_rows = [[str(r["변수"]), f"{float(r['PSI']):.2f}", str(r["판정"])] for _, r in month["psi"].head(5).iterrows()]
         top_rows = [[num(r["rank"]), str(r["id"]), r["stage"], pct(r["p"]), money(r["bill"]), money(r["gain"]), r["why"]] for r in month["rows"]]
         sec.append(dict(id="month", no="06", title="이번 달 관리 명단", en="Action List", step=f"6단계 이번 달 관리 명단 · {month_name}", blocks=[
             dict(type="kv", title="이번 달 연락 계획", rows=[("확률을 계산한 고객", f"{num(month['n'])}명 (정보 부족 {num(month['lack'])}명 제외)"), ("문자·앱 알림 대상", f"{num(month['sms'])}명 (그중 지금 연체가 아닌 고객 {num(month['sms_ok'])}명)"),
                                                        ("담당자 개별 안내 대상", f"{num(month['call'])}명 (한도 {num(month['K'])}명)"), ("기대 절감액", m(month["saving"])),
                                                        ("현재 방식의 기대 절감액", m(month["cur_saving"])), ("분포 변화 판정", f"{month['verdict']} ({month['worst']} PSI {month['worst_psi']:.2f})")]),
-            dict(type="table", title=f"개별 안내 기대 절감액이 큰 고객 {num(len(top_rows))}명 (금액 단위: {unit})", head=["순위", "고객번호", "연락 단계", "연체 확률", "최근 청구액", "기대 절감액", "주요 사유"], rows=top_rows, align="rllrrrl", wide=True)]))
+            dict(type="hbar", title=f"연락 단계별 인원 (이번 달 {num(month['n'])}명)", unit="명", color=BLUE,
+                 items=[(nm_, float(n_), f"{num(n_)}명 ({pct(n_ / max(month['n'], 1))})", c_) for nm_, n_, c_ in
+                        [("담당자 개별 안내", month["call"], BLUE), ("문자·앱 알림만 (개별 안내 대상 제외)", month["sms"] - month["call"], AQUA), ("연락 없음", month["n"] - month["sms"], GRAY)]]),
+            dict(type="table", title=f"개별 안내 기대 절감액이 큰 고객 {num(len(top_rows))}명 (금액 단위: {unit})", head=["순위", "고객번호", "연락 단계", "연체 확률", "최근 청구액", "기대 절감액", "주요 사유"], rows=top_rows, align="rllrrrl", wide=True),
+            dict(type="table", title=f"분포 변화 점검: PSI가 큰 변수 {num(len(psi_rows))}개 (판정: {month['verdict']})", head=["변수", "PSI", "판정"], rows=psi_rows, align="lrl"),
+            dict(type="note", title="읽는 법", wide=False,
+                 text="PSI는 이번 달 고객의 분포가 학습 때와 얼마나 달라졌는지 나타냅니다. 0.10 미만이면 안정, 0.10 이상이면 주의, 0.25 이상이면 최근 데이터로 다시 학습하는 것을 권합니다. "
+                      "기대 절감액은 연체 확률과 청구액, 비용·효과 가정으로 계산한 예상값이며, 주요 사유는 원인이 아니라 신호입니다.")]))
     else:
         sec.append(dict(id="month", no="06", title="이번 달 관리 명단", en="Action List", step="6단계 이번 달 관리 명단", blocks=[
             dict(type="note", text="이번 달 고객 파일이 아직 없습니다. 6단계에서 이번 달 파일을 올린 뒤 보고서를 다시 만들면, 연락 대상 인원과 기대 절감액, 개별 안내 상위 고객이 이 자리에 들어갑니다.")]))
@@ -345,6 +408,8 @@ def rule_text(doc: dict) -> dict:
     seg = v["seg"]
     seg_txt = (f"'{seg.iloc[0]['고객군']}' {num(seg.iloc[0]['고객 수'])}명의 연체율은 {pct(seg.iloc[0]['연체율'])}로, 지금 정상인 고객 평균({pct(seg.attrs['ok_rate'])})의 {seg.iloc[0]['지금 정상인 고객 평균 대비']:,.2f}배입니다."
                if len(seg) else "지금 정상인 고객 중에서 연체율이 뚜렷하게 높은 집단은 보이지 않았습니다.")
+    corr = v["corr"][[c_ for c_ in v["corr"].index if c_ not in core.NOMINAL]].dropna()
+    corr_txt = f" 다음 달 연체와 관련이 가장 큰 변수는 {core.kor(corr.index[0])}(상관계수 {float(corr.iloc[0]):+.2f})입니다." if len(corr) else ""
     summary = [
         f"분석한 고객 {num(v['n_used'])}명 중 다음 달 연체 고객은 {num(v['n_pos'])}명({pct(v['rate'])})입니다. 학습용 {num(v['n_tr'])}명, 검증용 {num(v['n_va'])}명, 평가용 {num(v['n_te'])}명으로 나눴습니다.",
         "지금은 연체가 아니어서 현재 방식에서는 빠지는 고객 중에도 위험한 집단이 있습니다. " + seg_txt,
@@ -355,13 +420,13 @@ def rule_text(doc: dict) -> dict:
         "data": f"올린 파일에서 {num(v['n_used'])}명을 분석했고, 그중 {pct(v['rate'])}가 다음 달에 연체했습니다. 연체 고객이 적은 편이라 정확도만 보면 모형이 좋아 보이기 쉽습니다. "
                 f"그래서 연체 고객을 얼마나 찾는지와 비용으로 판단합니다. 세 세트의 연체율이 같도록 {v['split']} 비율로 나눴습니다.",
         "explore": f"지금 연체 중인 고객 {num(v['bad_n'])}명은 {pct(v['bad_rate'])}가 다음 달에도 연체했고, 지금 연체가 아닌 고객 {num(v['ok_n'])}명은 {pct(v['ok_rate'])}가 연체했습니다. "
-                   f"연체 개월이 길수록 연체율이 높아집니다. {seg_txt} 이런 고객이 연체 전에 먼저 연락해야 하는 대상입니다.",
+                   f"{seg_txt} 이런 고객이 연체 전에 먼저 연락해야 하는 대상입니다." + corr_txt,
         "prep": (f"빈칸은 학습용에서 구한 값으로 채웠고(고객 {num(v['filled'])}명), 정보가 너무 적은 고객 {num(v['n_lack'])}명은 따로 분리했습니다. " if (v["filled"] or v["n_lack"])
                  else "이 데이터에는 빈칸이 없어 채운 값이 없습니다. ") +
                 f"상환상태는 연체 개월 수로 바꿔 넣었고, 변수는 {num(v['n_feat'])}개를 썼습니다" + (" (추천 14개 그대로)." if v["is_rec"] else " (추천과 다르게 직접 고름).")
-                + " 평균과 표준편차 같은 값은 학습용에서만 계산해 검증용과 평가용을 미리 보지 않았습니다.",
+                + f" 변수끼리 겹치는 정도(VIF)의 최댓값은 {v['vif_max']:,.2f}입니다. 평균과 표준편차 같은 값은 학습용에서만 계산해 검증용과 평가용을 미리 보지 않았습니다.",
         "model": f"로지스틱 회귀, 의사결정나무, 신경망을 같은 조건에서 학습했습니다. 선택 이유는 '{v['why']}'입니다. "
-                 f"평가용에서 cut-off 0.50일 때 연체 고객 중 찾아낸 비율(민감도)은 {v['te_recall']:.2f}, 정확도는 {v['te_acc']:.2f}입니다. cut-off를 낮추면 더 많은 연체 고객을 찾습니다.",
+                 f"평가용에서 cut-off 0.50일 때 연체 고객 중 찾아낸 비율(민감도)은 {v['te_recall']:.2f}, 정확도는 {v['te_acc']:.2f}입니다. 이때 실제 연체 고객 {num(v['cm_tp'] + v['cm_fn'])}명 중 {num(v['cm_tp'])}명을 찾았고 {num(v['cm_fn'])}명을 놓쳤습니다. cut-off를 낮추면 더 많은 연체 고객을 찾습니다.",
         "strategy": (f"놓친 연체 1명의 평균 손해는 {m(S['avg_fn'])}, 헛된 안내 1명의 손해는 {m(S['fp_cost'])}입니다. " + (f"놓친 연체가 {S['ratio']:,.2f}배 비싸므로 " if np.isfinite(S["ratio"]) and S["ratio"] > 1 else "")
                      + f"비용이 가장 낮은 cut-off는 {S['cut']:.2f}입니다. 제안 방식의 예상 절감액은 {m(new['예상 절감액'])}, 현재 방식은 {m(cur['예상 절감액'])}입니다. "
                      f"가정을 바꿔 본 {num(len(S['sens']))}가지 경우 중 {num(S['n_win'])}가지에서 제안 방식의 예상 절감액이 더 큽니다."),
@@ -388,7 +453,9 @@ def ai_facts(doc: dict) -> dict:
     for s in doc["sections"]:
         blocks = {}
         for b in s["blocks"]:
-            if s["id"] == "month" and b["type"] == "table":
+            if b.get("ai") is False or b["type"] == "note":
+                continue                                       # 본문의 다른 표와 겹치는 블록, 읽는 법 안내는 보내지 않음
+            if b["type"] == "table" and "고객번호" in b["head"]:
                 continue                                       # 고객별 명단은 보내지 않음
             if b["type"] == "kv":
                 blocks[b["title"]] = dict(b["rows"])
@@ -777,7 +844,7 @@ def build_tables(doc: dict, T: dict, D: dict, C: dict, cfg: dict, setup: dict, c
         sm[["모형", "선택 설정", "검증용 AUC", "평가용 AUC", "검증용 예상 절감액", "선택"]].rename(columns={"검증용 예상 절감액": f"검증용 예상 절감액({unit})"}),
         {"검증용 AUC": "f4", "평가용 AUC": "f4", f"검증용 예상 절감액({unit})": "money"}, body=True)
     met = {c: "f2" for c in ["정확도", "정밀도", "민감도(재현율)", "재현율(민감도)", "특이도", "F1"]} | {"AUC": "f4"}
-    add("4 모형별 성과", "세 모형의 학습용·평가용 성과 (cut-off 0.50)", "4단계", D["perf"], met)
+    add("4 모형별 성과", "세 모형의 학습용·평가용 성과 (cut-off 0.50)", "4단계", D["perf"], met, body=True)
     add("4 최종 모형 성과", f"최종 모형 {v['chosen']}의 학습용·검증용·평가용 성과와 혼동행렬", "4단계", core.final_table(T, D),
         met | {c: "int" for c in ["고객 수", "TP", "FN", "FP", "TN"]})
     coef = pd.Series(T["best"]["logit"]["_est"].coef_[0], index=T["columns"])
@@ -796,16 +863,10 @@ def build_tables(doc: dict, T: dict, D: dict, C: dict, cfg: dict, setup: dict, c
         cmp[c] = conv(cmp[c])
     add("5 전략 비교", f"현재 방식과 제안 방식 (평가용 {S['n_te']:,}명, 개별 안내 {S['K']:,}명 한도)", "5단계", cmp.rename(columns={c: f"{c}({unit})" for c in keys[3:]}),
         {c: "int" for c in keys[:3]} | {f"{c}({unit})": "money" for c in keys[3:]}, body=True)
-    rows = []
-    pay0 = T["F_te"]["PAY_0_RAW"].values
-    for pc in [1, 2, 3, 5, 8, 10, 15]:
-        kk = max(1, int(round(len(y_te) * pc / 100)))
-        a = core.realized_saving(y_te, e_te, *core.current_plan(pay0, e_te, kk), C)["예상 절감액"]
-        b = core.realized_saving(y_te, e_te, *core.make_plan(p_te, e_te, C, kk), C)["예상 절감액"]
-        rows.append([f"고객의 {pc}%", kk, conv(a), conv(b), conv(b - a)])
+    rows = [[f"고객의 {pc:g}%", kk, conv(a), conv(b), conv(d)] for pc, kk, a, b, d, _ in S["cap"]]
     add("5 안내 인원별 절감액", "개별 안내 가능 인원이 달라지면 (평가용, 예상 절감액)", "5단계",
         pd.DataFrame(rows, columns=["개별 안내 한도", "개별 안내 가능 인원", f"현재 방식({unit})", f"제안 방식({unit})", f"차이({unit})"]),
-        {"개별 안내 가능 인원": "int", f"현재 방식({unit})": "money", f"제안 방식({unit})": "money", f"차이({unit})": "money"})
+        {"개별 안내 가능 인원": "int", f"현재 방식({unit})": "money", f"제안 방식({unit})": "money", f"차이({unit})": "money"}, body=True)
     add("5 가정을 바꾸면", "가정을 바꾸면 (평가용, 예상 절감액)", "5단계",
         pd.DataFrame([[nm, conv(a), conv(b), conv(d)] for nm, a, b, d in S["sens"]], columns=["가정", f"현재 방식({unit})", f"제안 방식({unit})", f"차이({unit})"]),
         {f"현재 방식({unit})": "money", f"제안 방식({unit})": "money", f"차이({unit})": "money"}, body=True)
@@ -1031,7 +1092,7 @@ def _svg_hbar(b: dict) -> str:
         w = max(2.0, bar_w * it[1] / vmax)
         color = it[3] if len(it) > 3 else b.get("color", BLUE)
         out.append(f"<text x='0' y='{y + 11}' font-size='11' fill='#3b4a59'>{esc(it[0])}</text>")
-        out.append(f"<rect x='0' y='{y + 15}' width='{w:.1f}' height='12' rx='3' fill='{color}'/>")
+        out.append(f"<rect x='0' y='{y + 15}' width='{w:.1f}' height='12' rx='3' fill='{color}'><title>{esc(it[0])}: {esc(it[2])}</title></rect>")
         out.append(f"<text x='{w + 6:.1f}' y='{y + 25}' font-size='11' font-weight='700' fill='#16324a'>{esc(it[2])}</text>")
     if b.get("ref"):
         x = bar_w * b["ref"][0] / vmax
@@ -1042,7 +1103,7 @@ def _svg_hbar(b: dict) -> str:
 
 
 def _html_block(b: dict) -> str:
-    cls = " class='wide x'" if b.get("small") else " class='wide'" if b.get("wide") or b["type"] in ("tags", "note") else ""
+    cls = " class='wide x'" if b.get("small") else " class='wide'" if b.get("wide", b["type"] in ("tags", "note")) else ""
     t = f"<p class='bt'>{esc(b['title'])}</p>" if b.get("title") else ""
     if b["type"] == "kv":
         body = "<table class='kv'>" + "".join(f"<tr><td>{esc(k)}</td><td>{esc(v)}</td></tr>" for k, v in b["rows"]) + "</table>"
@@ -1334,6 +1395,8 @@ def to_pdf(doc: dict, text: dict) -> bytes:
 
     # ── 단계별 ──
     for s in doc["sections"]:
+        b0 = s["blocks"][0]                                # 단계 제목만 쪽 끝에 남지 않게, 첫 블록이 들어갈 자리까지 확인
+        need(16 + (min(len(b0["rows"]) + 1, 13) * 6.2 + 8 if b0["type"] in ("table", "kv") else len(b0["items"]) * 8.2 + 14 if b0["type"] == "hbar" else 14))
         h2(s["no"], s["title"], s["en"], s["step"])
         for b in s["blocks"]:
             if b.get("title"):
