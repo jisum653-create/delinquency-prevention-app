@@ -1,20 +1,29 @@
 """
-연체 예방 우선관리 - 분석 보고서 (report.py)
+연체 예방 우선관리 - 분석 보고서 (reportgen.py)
 
 1~7단계에서 계산한 결과를 한 장의 보고서로 묶는다.
  ① build(): 단계별 결과를 모아 보고서 내용(표·그래프·숫자)을 만든다.
  ② rule_text(): 숫자를 읽어 주는 기본 해석 문장을 만든다(인터넷 연결이 없어도 항상 작동).
- ③ gemini_text(): Gemini에 '집계한 숫자만' 보내 쉬운 해석을 받아 온다(키가 있을 때만).
-    고객 한 명 한 명의 정보는 보내지 않는다. 받아 온 문장에 보고서에 없는 숫자가 있으면 그 문장은 뺀다.
- ④ to_html(), to_pdf(): 같은 내용을 HTML과 PDF 파일로 만든다.
+ ③ gemini_text(): Gemini에 '집계한 숫자만' 보내 쉬운 해석을 받아 온다(키가 있을 때만, 화면에는 드러내지 않고 뒤에서 실행).
+    고객 한 명 한 명의 정보는 보내지 않는다. 받아 온 문장은 한 문장씩 검사한다:
+    보고서에 없는 숫자, 단위가 다른 숫자, 과장하는 말, 효과를 단정하는 말, 결과와 반대인 말이 있으면 그 문장을 빼고
+    한 번 더 Gemini에 '근거가 있는 문장인지' 확인을 맡긴다. 빠진 자리는 ②의 기본 해석으로 채운다.
+ ④ build_tables(), to_xlsx(): 단계별 표 전체를 엑셀 파일로 만든다. 보고서 부록에도 같은 표를 넣을 수 있다.
+ ⑤ to_html(), to_pdf(): 같은 내용을 HTML과 PDF 파일로 만든다.
 
-보고서 구성은 기업 분석 보고서에서 흔히 쓰는 순서를 따랐다: 머리띠(대상·꼬리표·작성일) → 핵심 지표 →
-핵심 요약과 현황표 → 단계별 표·그래프와 해석 → 유의사항. 화면(app.py)과 분석(engine.py)은 건드리지 않는다.
+보고서 구성은 국내 신용평가사의 평가보고서 순서를 참고했다(신용 분야 독자에게 익숙한 순서):
+  평가 개요 → 주요 재무지표 → 평가 의견 → 주요 등급논리 → (등급변동요인) → 본문 → 유의사항 → 등급 정의
+이 보고서에서는 같은 자리에 다음을 둔다:
+  분석 개요(제안 방식과 현재 방식) → 주요 지표(학습·검증·평가) → 분석 의견 → 주요 판단 근거 → 결론이 달라지는 조건
+  → 단계별 상세 → 할 일 → 유의사항 → 지표와 용어의 정의
+참고한 자료의 주소는 웹앱 7단계 '가정·한계·출처'에 있다. 문구와 디자인은 가져오지 않았다. 화면(app.py)과 분석(engine.py)은 건드리지 않는다.
 """
 import html as _html
+import io
 import json
 import os
 import re
+import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
@@ -30,6 +39,12 @@ KST = timezone(timedelta(hours=9))
 GEMINI_MODEL = "gemini-3.8-flash"          # 기본 모델. 비밀 값 GEMINI_MODEL로 바꿀 수 있고, 없는 모델이면 쓸 수 있는 모델을 찾아 다시 시도함
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta"
 BANNED = ["조기경보", "조기 경보", "부도", "전화", "가설"]     # 이 서비스에서 쓰지 않는 표현
+# 과장하거나 단정하는 말. 해석 문장에 들어 있으면 그 문장을 쓰지 않는다
+OVERCLAIM = ["확실", "반드시", "보장", "틀림없", "무조건", "완벽", "획기", "압도", "탁월", "월등", "현저", "극대화", "혁신", "놀라", "엄청",
+             "입증", "증명", "매우", "훨씬", "대폭", "급증", "급감", "크게 늘", "크게 줄", "크게 높", "크게 낮", "크게 개선", "크게 앞", "크게 웃", "최고의", "최상"]
+# 연락의 효과를 사실처럼 말하는 표현. '예상', '기대', '가정' 같은 말이 함께 있을 때만 허용한다
+EFFECT = re.compile(r"막을 수 있|줄일 수 있|예방할 수 있|방지할 수 있|낮출 수 있|막습니다|막아 줍니다|줄어듭니다|줄입니다|예방합니다|방지합니다|낮춥니다|해결")
+HEDGE = ("예상", "기대", "가정", "가능성", "추정", "실험")
 SECTION_IDS = ["data", "explore", "prep", "model", "strategy", "month"]
 
 
@@ -97,12 +112,16 @@ def month_facts(R: dict, new_raw: pd.DataFrame, C: dict, cap_pct: float, K: int 
     order = np.argsort(-gain, kind="stable")[:top]
     rows = [dict(rank=i + 1, id=ids[j], stage="개별 안내" if call[j] else "문자" if sms[j] else "연락 없음", p=float(p[j]), bill=float(e[j]), gain=float(gain[j]), why=why[j])
             for i, j in enumerate(order)]
+    full = pd.DataFrame({"고객번호": ids, "연락 단계": np.where(call, "개별 안내", np.where(sms, "문자", "연락 없음")), "연체 확률": p, "최근 청구액": e,
+                         "손익분기 확률": core.breakeven_prob(e, C), "개별 안내 기대 절감액": gain, "비고": np.where(S["_filled"].to_numpy() > 0, "채운 값 있음", ""), "주요 사유": why})
+    full = full.iloc[np.argsort(-gain, kind="stable")].reset_index(drop=True)
+    full.insert(0, "순위", range(1, len(full) + 1))
     psi = core.psi_table(R["F_tr"], S, [f for f in R["features"] if f not in core.NOMINAL])
     worst = psi.iloc[0]
     verdict = "안정" if worst["PSI"] < 0.10 else "주의" if worst["PSI"] < 0.25 else "재학습 권장"
     return dict(n=len(S), lack=len(lack), filled=int((S["_filled"] > 0).sum()), K=K, sms=int(sms.sum()), call=int(call.sum()),
                 sms_ok=int((sms & (S["PAY_0_RAW"].to_numpy() <= 0)).sum()), saving=ex_new["기대 절감액"], cost=ex_new["연락 비용"],
-                cur_saving=ex_cur["기대 절감액"], rows=rows, verdict=verdict, worst=str(worst["변수"]), worst_psi=float(worst["PSI"]))
+                cur_saving=ex_cur["기대 절감액"], rows=rows, full=full, psi=psi, verdict=verdict, worst=str(worst["변수"]), worst_psi=float(worst["PSI"]))
 
 
 def build(T: dict, D: dict, C: dict, cfg: dict, setup: dict, data_name: str, money, unit: str,
@@ -174,6 +193,9 @@ def build(T: dict, D: dict, C: dict, cfg: dict, setup: dict, data_name: str, mon
         dict(type="hbar", title="최근 달 연체 개월별 다음 달 연체율", unit="%", color=BLUE,
              items=[(f"{r['구간']}개월" if str(r["구간"]).replace(",", "").isdigit() else f"{r['구간']}", float(r["연체율"]) * 100, f"{pct(r['연체율'])} · {num(r['고객 수'])}명") for _, r in pay0.iterrows()],
              ref=(base * 100, f"학습용 평균 {pct(base)}")),
+        dict(type="kv", title="지금 연체 여부별 다음 달 연체율 (학습용)", rows=[("지금 연체 중인 고객", f"{num(v['bad_n'])}명 · 연체율 {pct(v['bad_rate'])}"),
+                                                                ("지금 연체가 아닌 고객", f"{num(v['ok_n'])}명 · 연체율 {pct(v['ok_rate'])}"),
+                                                                ("학습용 전체", f"{num(v['n_tr'])}명 · 연체율 {pct(base)}")]),
         dict(type="table", title=f"주목할 고객군: 지금은 연체가 아닌데 연체율이 높은 집단 (지금 정상인 고객 평균 {pct(seg.attrs['ok_rate'])})",
              head=["고객군", "고객 수", "연체율", "평균 대비"], rows=seg_rows or [["뚜렷한 고객군이 보이지 않음", "-", "-", "-"]], align="lrrr")]))
 
@@ -215,15 +237,13 @@ def build(T: dict, D: dict, C: dict, cfg: dict, setup: dict, data_name: str, mon
     # ── 05 전략 ──
     strat_rows = [[nm, num(r["문자 인원"]), num(r["개별 안내 인원"]), num(r["개별 안내 중 실제 연체"]), money(r["막은 손실"]), money(r["연락 비용"]), money(r["예상 절감액"])]
                   for nm, r in [("현재 방식", cur), ("제안 방식", new)]]
-    sens_rows = [[nm, money(a), money(b), money(d)] for nm, a, b, d in S["sens"]]
     sec.append(dict(id="strategy", no="05", title="cut-off와 전략 비교", en="Strategy", step="5단계 cut-off·전략 비교 (평가용)", blocks=[
         dict(type="kv", title="두 가지 실수의 비용 (검증용)", rows=[("놓친 연체 1명의 평균 손해", m(S["avg_fn"])), ("헛된 안내 1명의 손해", m(S["fp_cost"])),
                                                             ("두 실수의 비용 차이", f"{S['ratio']:,.2f}배" if np.isfinite(S["ratio"]) else "-"), ("비용이 가장 낮은 cut-off", f"{S['cut']:.2f}"),
                                                             ("아무 연락도 안 할 때 예상 손실", m(S["base_loss"]))]),
         dict(type="hbar", title=f"예상 절감액 비교 (평가용 {num(S['n_te'])}명, 개별 안내 {num(S['K'])}명 한도)", unit=unit, color=BLUE,
              items=[("현재 방식", max(cur["예상 절감액"], 0), m(cur["예상 절감액"]), GRAY), ("제안 방식", max(new["예상 절감액"], 0), m(new["예상 절감액"]), BLUE)]),
-        dict(type="table", title=f"현재 방식과 제안 방식 (금액 단위: {unit})", head=["방식", "문자 인원", "개별 안내 인원", "안내 중 실제 연체", "막은 손실", "연락 비용", "예상 절감액"], rows=strat_rows, align="lrrrrrr", wide=True),
-        dict(type="table", title=f"가정을 바꾸면 (예상 절감액, 단위: {unit})", head=["가정", "현재 방식", "제안 방식", "차이"], rows=sens_rows, align="lrrr", wide=True)]))
+        dict(type="table", title=f"현재 방식과 제안 방식 (금액 단위: {unit})", head=["방식", "문자 인원", "개별 안내 인원", "안내 중 실제 연체", "막은 손실", "연락 비용", "예상 절감액"], rows=strat_rows, align="lrrrrrr", wide=True)]))
 
     # ── 06 이번 달 명단 ──
     if month:
@@ -252,8 +272,62 @@ def build(T: dict, D: dict, C: dict, cfg: dict, setup: dict, data_name: str, mon
     if demog:
         notes.insert(0, "차별 소지 주의: " + ", ".join(demog) + "을(를) 모형에 넣었습니다. 비교용으로만 쓰고, 도입 전 집단별 결과를 점검해야 합니다.")
     tags = ["대출 후 사후관리", f"분할 {split_txt}", f"변수 {num(len(setup['features']))}개", f"최종 모형 {chosen_name}", f"단위 {unit}"]
+
+    # ── 앞쪽 요약 (신용평가 보고서의 평가 개요 · 주요 재무지표 · 주요 등급논리 · 등급변동요인 자리) ──
+    diff = S["diff"]
+    overview = dict(type="table", title=f"분석 개요: 제안 방식과 현재 방식 (평가용 {num(S['n_te'])}명, 개별 안내 {num(S['K'])}명 한도)", head=["구분", "제안 방식", "현재 방식", "차이"], align="lrrr", wide=True, rows=[
+        ["예상 절감액", m(new["예상 절감액"]), m(cur["예상 절감액"]), m(diff) + (f" ({up:+.2%})" if up is not None else "")],
+        ["문자 대상", f"{num(new['문자 인원'])}명", f"{num(cur['문자 인원'])}명", f"{new['문자 인원'] - cur['문자 인원']:+,}명"],
+        ["개별 안내 대상", f"{num(new['개별 안내 인원'])}명", f"{num(cur['개별 안내 인원'])}명", f"{new['개별 안내 인원'] - cur['개별 안내 인원']:+,}명"],
+        ["개별 안내 대상 중 실제 연체", f"{num(new['개별 안내 중 실제 연체'])}명", f"{num(cur['개별 안내 중 실제 연체'])}명", f"{new['개별 안내 중 실제 연체'] - cur['개별 안내 중 실제 연체']:+,}명"],
+        ["연락 비용", m(new["연락 비용"]), m(cur["연락 비용"]), m(new["연락 비용"] - cur["연락 비용"])]])
+    f50 = ft[ft["cut-off"] == cuts[0]].set_index("데이터")
+    sets = ["학습용(Train)", "검증용(Valid)", "평가용(Test)"]
+    highlight = dict(type="table", title=f"주요 지표: 최종 모형 {chosen_name} (cut-off 0.50)", head=["지표", "학습용", "검증용", "평가용"], align="lrrr", wide=True, rows=
+                     [["고객 수"] + [f"{num(f50.loc[x, '고객 수'])}명" for x in sets], ["다음 달 연체율"] + [pct(yy.mean()) for yy in (T["y_tr"], T["y_va"], T["y_te"])]]
+                     + [[mt] + [(f"{float(f50.loc[x, mt]):.4f}" if mt == "AUC" else f"{float(f50.loc[x, mt]):.2f}") for x in sets] for mt in ["AUC", "정확도", "정밀도", "재현율(민감도)", "특이도", "F1"]])
+    reasons = []
+    if diff <= 0:
+        reasons.append(("이 데이터와 가정에서는 제안 방식이 현재 방식보다 낫지 않음", f"평가용 {num(S['n_te'])}명에서 제안 방식의 예상 절감액은 {m(new['예상 절감액'])}, 현재 방식은 {m(cur['예상 절감액'])}입니다. 비용·효과 가정과 개별 안내 한도를 다시 확인해야 합니다."))
+    if len(seg):
+        r0 = seg.iloc[0]
+        reasons.append(("지금 연체가 아닌 고객 중에도 연체율이 높은 집단이 있음",
+                        f"학습용에서 지금 연체가 아닌 고객 {num(v['ok_n'])}명의 연체율은 {pct(v['ok_rate'])}입니다. 그중 '{r0['고객군']}' {num(r0['고객 수'])}명은 {pct(r0['연체율'])}로 {r0['지금 정상인 고객 평균 대비']:,.2f}배입니다. "
+                        "이미 연체된 고객만 보는 방식에서는 이 고객들이 빠집니다."))
+    else:
+        reasons.append(("지금 연체 여부가 다음 달 연체와 관련이 큼", f"학습용에서 지금 연체 중인 고객 {num(v['bad_n'])}명의 연체율은 {pct(v['bad_rate'])}, 지금 연체가 아닌 고객 {num(v['ok_n'])}명은 {pct(v['ok_rate'])}입니다."))
+    if np.isfinite(S["ratio"]):
+        reasons.append((f"놓친 연체 1명의 손해가 헛된 안내 1명의 {S['ratio']:,.2f}배" if S["ratio"] > 1 else "헛된 안내의 손해가 놓친 연체보다 큼",
+                        f"검증용 기준으로 놓친 연체 1명의 평균 손해는 {m(S['avg_fn'])}, 헛된 안내 1명의 손해는 {m(S['fp_cost'])}입니다. 그래서 정확도가 아니라 비용으로 기준을 정했고, 비용이 가장 낮은 cut-off는 {S['cut']:.2f}입니다."))
+    reasons.append(("같은 인원이라도 고르는 기준에 따라 예상 절감액이 달라짐",
+                    f"문자만 보낼 때의 예상 절감액은 제안 방식 {m(S['new_sms'])}, 현재 방식 {m(S['cur_sms'])}입니다. 개별 안내 {num(S['K'])}명을 더하면 제안 방식 {m(new['예상 절감액'])}, 현재 방식 {m(cur['예상 절감액'])}입니다. "
+                    "제안 방식은 연체 확률과 청구액을 함께 보고 기대 절감액이 큰 순서로 고릅니다."))
+    reasons.append((f"최종 모형은 {chosen_name}", f"{D['why']}. 평가용 AUC는 " + ", ".join(f"{core.MODEL_NAMES[k_].split('(')[0]} {auc_te[k_]:.4f}" for k_ in best) + "입니다. 모형과 기준은 검증용으로만 골랐고 평가용은 마지막에 한 번만 확인했습니다."))
+    d0 = S["sens"][0][3]
+    trig_rows = []
+    for nm, a_, b_, d_ in S["sens"]:
+        verdict = "제안 방식의 예상 절감액이 더 큼" if d_ > 0 else "제안 방식의 우위가 사라짐"
+        change = "기준" if nm == "지금 설정" else ("차이가 커짐" if d_ > d0 else "차이가 작아짐" if d_ < d0 else "차이가 같음")
+        trig_rows.append([nm, money(a_), money(b_), money(d_), change, verdict])
+    triggers = dict(type="table", title=f"가정이 달라질 때의 예상 절감액 (평가용, 단위: {unit})", head=["가정", "현재 방식", "제안 방식", "차이", "지금 설정 대비", "판정"], rows=trig_rows, align="lrrrll", wide=True)
+    watch_rows = [["분포 변화(PSI)", "0.10 이상이면 주의, 0.25 이상이면 최근 데이터로 다시 학습", (f"이번 달 {month['verdict']} ({month['worst']} PSI {month['worst_psi']:.2f})" if month else "이번 달 파일 없음")],
+                  ["개별 안내 효과", "문자와 같은 수준(1배)이면 개별 안내의 추가 이득이 없음", f"지금 가정 문자의 {cfg['call_mult']:,.1f}배"],
+                  ["예방 효과 가정", "연락 여부와 납부 결과를 기록해 실제 값으로 바꾸면 금액을 다시 계산", f"지금 가정 문자 {cfg['sms_eff_pct']:,.1f}%"],
+                  ["개별 안내 한도", "담당자 인원이 달라지면 대상과 금액을 다시 계산", f"지금 고객의 {cfg['cap_pct']:,.1f}% ({num(S['K'])}명)"]]
+    watch = dict(type="table", title="다시 점검할 조건", head=["점검 항목", "기준", "지금 상태"], rows=watch_rows, align="lll", wide=True)
+    glossary = [("다음 달 연체", "이 보고서의 정답. 1 = 다음 달 연체 발생, 0 = 정상 납부"),
+                ("학습용·검증용·평가용", "데이터를 셋으로 나눈 것. 학습용으로 배우고, 검증용으로 모형과 기준을 고르고, 평가용은 마지막에 한 번만 확인"),
+                ("cut-off", "연체 확률이 이 값 이상이면 '연체할 고객'으로 보는 기준선"),
+                ("AUC", "연체 고객과 정상 고객을 얼마나 잘 가려내는지 나타내는 값. 0.5는 무작위, 1에 가까울수록 잘 가려냄"),
+                ("정확도", "전체 고객 중 맞게 예측한 비율"), ("정밀도", "연체할 것으로 예측한 고객 중 실제로 연체한 비율"),
+                ("재현율(민감도)", "실제 연체 고객 중 찾아낸 비율"), ("특이도", "실제 정상 고객 중 정상으로 예측한 비율"), ("F1", "정밀도와 재현율을 함께 본 값"),
+                ("예상 절감액", "연락으로 막을 것으로 예상되는 손실에서 연락 비용을 뺀 금액. 비용·효과 가정에 따른 예상값"),
+                ("기대 절감액", "고객 한 명에게 연락할 때 기대되는 절감액. 연체 확률 × 청구액 × 손실률 × 예방 효과 − 연락 비용"),
+                ("현재 방식 · 제안 방식", "현재 방식은 이미 연체 중인 고객에게만 연락. 제안 방식은 기대 절감액이 큰 고객 순서로 문자와 개별 안내를 배정"),
+                ("PSI", "이번 달 고객의 분포가 학습 때와 얼마나 달라졌는지 나타내는 값")]
     return dict(title="연체 예방 우선관리", sub="분석 보고서", data_name=data_name, author=author, made_at=datetime.now(KST).strftime("%Y.%m.%d %H:%M"),
-                tags=tags, kpis=kpis, snapshot=snapshot, sections=sec, notes=notes, v=v)
+                tags=tags, kpis=kpis, snapshot=snapshot, overview=overview, highlight=highlight, reasons=reasons, triggers=triggers, watch=watch, glossary=glossary,
+                sections=sec, notes=notes, v=v)
 
 
 # ══════════════════════════════════════════════════════════════
@@ -302,11 +376,11 @@ def rule_text(doc: dict) -> dict:
     actions = ["개별 안내 대상은 기대 절감액이 큰 순서대로 담당자가 먼저 안내하고, 문자 대상에게는 납부일 전에 문자를 보냅니다.",
                "연락 여부와 납부 결과를 기록해, 지금은 가정으로 둔 예방 효과를 실제 값으로 바꿉니다.",
                "매달 분포 변화 점검에서 '재학습 권장'이 나오면 최근 데이터로 모형을 다시 학습합니다."]
-    return dict(headline=headline, summary=summary, sections=sections, actions=actions, by="기본 해석 (규칙으로 만든 문장)", ai=False)
+    return dict(headline=headline, summary=summary, sections=sections, actions=actions, ai=False)
 
 
 # ══════════════════════════════════════════════════════════════
-# 3. Gemini 해석: 집계한 숫자만 보내고, 돌아온 문장의 숫자를 확인한다
+# 3. Gemini 해석: 집계한 숫자만 보내고, 돌아온 문장을 한 문장씩 검사한다 (화면에는 드러내지 않음)
 # ══════════════════════════════════════════════════════════════
 def ai_facts(doc: dict) -> dict:
     """Gemini에 보내는 내용. 표의 숫자(집계값)와 설정뿐이며 고객 한 명 한 명의 정보는 넣지 않는다."""
@@ -325,6 +399,10 @@ def ai_facts(doc: dict) -> dict:
             elif b["type"] == "tags":
                 blocks[b["title"]] = b["items"]
         out["단계별 결과"][s["id"] + " · " + s["title"]] = blocks
+    for key in ("overview", "highlight", "triggers", "watch"):
+        b = doc[key]
+        out[b["title"]] = [dict(zip(b["head"], r)) for r in b["rows"]]
+    out["주요 판단 근거"] = [f"{t}: {x}" for t, x in doc["reasons"]]
     out["유의사항"] = doc["notes"]
     return out
 
@@ -334,12 +412,16 @@ def make_prompt(doc: dict) -> str:
         "당신은 저축은행 여신 사후관리 담당자에게 분석 결과를 쉽게 풀어 주는 분석가입니다.\n"
         "아래 [분석 결과]는 '연체 예방 우선관리' 웹앱이 계산한 숫자입니다. 통계를 모르는 담당자가 읽고 바로 이해할 수 있게 해석해 주세요.\n\n"
         "[반드시 지킬 규칙]\n"
-        "1. 숫자는 [분석 결과]에 있는 것만, 표기 그대로 씁니다. 반올림하거나 새로 계산한 숫자, 어림한 숫자를 쓰지 않습니다.\n"
-        "2. 쉬운 우리말, '~합니다' 문체로 씁니다. 전문 용어는 처음 나올 때 괄호로 짧게 풀이합니다.\n"
-        "3. 이 서비스는 연락 수단을 '문자'와 '개별 안내'라고 부릅니다. '조기경보', '부도', '전화', '가설'이라는 말은 쓰지 않습니다.\n"
-        "4. 예상 절감액은 가정에 따른 예상값이라는 점을 흐리지 않습니다. 원인이라고 단정하지 않습니다.\n"
-        "5. 이모지, 마크다운 기호(*, #)를 쓰지 않습니다.\n"
-        "6. 아래 JSON 형식으로만 답합니다. 다른 글은 붙이지 않습니다.\n\n"
+        "1. [분석 결과]에 있는 사실만 씁니다. 표에 없는 사실, 배경 지식, 업계 통계, 추측을 덧붙이지 않습니다.\n"
+        "2. 숫자는 [분석 결과]에 있는 것만, 표기와 단위 그대로 씁니다. 반올림하거나 새로 계산한 숫자, 어림한 숫자, 단위를 바꾼 숫자를 쓰지 않습니다.\n"
+        "3. 과장하지 않습니다. '매우', '훨씬', '크게', '대폭', '획기적', '확실히', '반드시', '보장', '입증' 같은 말을 쓰지 않고, 크기는 숫자로만 말합니다.\n"
+        "4. 예상 절감액과 기대 절감액은 가정에 따른 예상값입니다. 실제로 아낀 돈처럼 쓰지 않고, 항상 '예상' 또는 '기대'라는 말을 붙입니다.\n"
+        "5. 연락하면 연체가 줄어든다고 단정하지 않습니다. 모형은 연체할 가능성이 높은 고객을 찾을 뿐입니다. 원인이라고 말하지 않습니다.\n"
+        "6. 불리한 결과도 그대로 씁니다. 제안 방식이 현재 방식보다 낫지 않으면 낫지 않다고 씁니다.\n"
+        "7. 쉬운 우리말, '~합니다' 문체로 씁니다. 전문 용어는 처음 나올 때 괄호로 짧게 풀이합니다. 한 문장에는 한 가지 내용만 담습니다.\n"
+        "8. 이 서비스는 연락 수단을 '문자'와 '개별 안내'라고 부릅니다. '조기경보', '부도', '전화', '가설'이라는 말은 쓰지 않습니다.\n"
+        "9. 이모지, 마크다운 기호(*, #)를 쓰지 않습니다.\n"
+        "10. 아래 JSON 형식으로만 답합니다. 다른 글은 붙이지 않습니다.\n\n"
         "[답 형식]\n"
         '{"headline": "가장 중요한 결론 한 문장",\n'
         ' "summary": ["핵심 요약 문장 3~4개"],\n'
@@ -368,76 +450,134 @@ def _err(e: urllib.error.HTTPError) -> tuple[int, str]:
     return e.code, msg
 
 
-def call_gemini(prompt: str, key: str, model: str = GEMINI_MODEL, timeout: int = 60, base: str = GEMINI_URL) -> tuple[str, str]:
-    """Gemini에 물어보고 (답 글, 실제로 쓴 모델 이름)을 돌려준다. 실패하면 GeminiError(사용자에게 보여 줄 이유)."""
+def _other_models(base: str, key: str, timeout: int, tried: list[str]) -> list[str]:
+    """쓸 수 있는 모델 목록에서 글 생성용 가벼운(flash) 모델을 고른다. 최신 순, 'lite'는 뒤로."""
+    try:
+        names = [mm["name"].split("/")[-1] for mm in _post(f"{base}/models?pageSize=200", key, None, timeout).get("models", [])
+                 if "generateContent" in mm.get("supportedGenerationMethods", [])]
+    except Exception:
+        return []
+    skip = ("image", "tts", "audio", "live", "embedding", "vision", "exp", "thinking", "robotics", "computer", "preview")
+    cand = [n for n in names if n.startswith("gemini") and "flash" in n and not any(x in n for x in skip) and n not in tried]
+    return sorted([n for n in cand if "lite" not in n], reverse=True) + sorted([n for n in cand if "lite" in n], reverse=True)
+
+
+def call_gemini(prompt: str, key: str, model: str = GEMINI_MODEL, timeout: int = 45, base: str = GEMINI_URL,
+                log: list | None = None, waits: tuple = (2, 5), budget: float = 100.0) -> tuple[str, str]:
+    """Gemini에 물어보고 (답 글, 실제로 쓴 모델 이름)을 돌려준다. 실패하면 GeminiError.
+    서버가 혼잡하다고 답하면(500·502·503·504) 잠깐 기다렸다가 다시 묻고, 그래도 안 되면 다른 모델로 넘어간다.
+    log에는 (모델, 결과)가 차례로 쌓인다(점검용)."""
+    log = [] if log is None else log
+    t_end = time.time() + budget
     contents = [{"role": "user", "parts": [{"text": prompt}]}]
-    bodies = [{"contents": contents, "generationConfig": {"temperature": 0.2, "responseMimeType": "application/json"}}, {"contents": contents}]
-    tried_models = [model]
-    for _ in range(2):                                   # 모델이 없으면 쓸 수 있는 모델을 찾아 한 번 더
-        for i, body in enumerate(bodies):
+    bodies = [{"contents": contents, "generationConfig": {"temperature": 0, "responseMimeType": "application/json"}}, {"contents": contents}]
+    models, listed, last = [model], False, "Gemini 요청이 실패했습니다."
+    i = 0
+    while i < len(models) and i < 4:
+        m, b, tries = models[i], 0, 0
+        while True:
+            if time.time() > t_end:
+                raise GeminiError("Gemini 응답이 너무 늦어 중단했습니다.")
             try:
-                res = _post(f"{base}/models/{tried_models[-1]}:generateContent", key, body, timeout)
+                res = _post(f"{base}/models/{m}:generateContent", key, bodies[b], timeout)
                 parts = (res.get("candidates") or [{}])[0].get("content", {}).get("parts", [])
-                text = "".join(p.get("text", "") for p in parts)
-                if not text.strip():
-                    raise GeminiError("Gemini가 빈 답을 돌려주었습니다.")
-                return text, tried_models[-1]
+                text = "".join(p.get("text", "") for p in parts if not p.get("thought"))
+                if text.strip():
+                    log.append((m, "ok"))
+                    return text, m
+                log.append((m, "empty")); last = "Gemini가 빈 답을 돌려주었습니다."
+                break
             except urllib.error.HTTPError as e:
                 code, msg = _err(e)
+                log.append((m, code))
                 if "API key" in msg or code in (401, 403):
                     raise GeminiError("Gemini 키가 맞지 않거나 사용 권한이 없습니다. 키를 다시 확인해 주세요.")
-                if code == 429:
-                    raise GeminiError("Gemini 사용 한도를 넘었습니다. 잠시 뒤 다시 시도해 주세요.")
-                if code == 404:
-                    break                                # 모델 이름이 없음 → 아래에서 다른 모델을 찾음
-                if code == 400 and i == 0:
-                    continue                             # 설정 항목을 받지 않는 경우 → 기본 요청으로 다시
-                raise GeminiError(f"Gemini 요청이 실패했습니다 (오류 {code}).")
-            except GeminiError:
-                raise
+                if code == 400 and b == 0:
+                    b = 1                                 # 설정 항목을 받지 않는 경우 → 기본 요청으로 다시
+                    continue
+                if code in (500, 502, 503, 504) and tries < len(waits):
+                    time.sleep(waits[tries]); tries += 1  # 서버 혼잡 → 잠깐 기다렸다가 다시
+                    continue
+                last = {404: f"Gemini 모델 '{m}'을(를) 쓸 수 없습니다.", 429: "Gemini 사용 한도를 넘었습니다. 잠시 뒤 다시 시도해 주세요."}.get(code, f"Gemini 요청이 실패했습니다 (오류 {code}).")
+                break                                     # 이 모델로는 안 됨 → 다른 모델로
             except Exception as e:
-                raise GeminiError(f"Gemini에 연결하지 못했습니다 ({type(e).__name__}).")
-        else:
-            raise GeminiError("Gemini 요청이 실패했습니다.")
-        try:                                             # 쓸 수 있는 모델 목록에서 가벼운(flash) 최신 모델을 고름
-            names = [mm["name"].split("/")[-1] for mm in _post(f"{base}/models?pageSize=200", key, None, timeout).get("models", [])
-                     if "generateContent" in mm.get("supportedGenerationMethods", [])]
-        except Exception:
-            names = []
-        skip = ("image", "tts", "audio", "live", "embedding", "vision", "lite", "exp", "thinking", "robotics", "computer")
-        cand = sorted([n for n in names if n.startswith("gemini") and "flash" in n and not any(s in n for s in skip) and n not in tried_models], reverse=True)
-        if not cand:
-            raise GeminiError(f"Gemini 모델 '{tried_models[-1]}'을(를) 쓸 수 없습니다. 비밀 값 GEMINI_MODEL에 쓸 수 있는 모델 이름을 넣어 주세요.")
-        tried_models.append(cand[0])
-    raise GeminiError("Gemini 모델을 찾지 못했습니다.")
+                log.append((m, type(e).__name__))
+                if tries < 1:
+                    time.sleep(waits[0] if waits else 0); tries += 1
+                    continue
+                last = f"Gemini에 연결하지 못했습니다 ({type(e).__name__})."
+                break
+        if not listed:
+            models += _other_models(base, key, min(timeout, 20), models)[:3]
+            listed = True
+        i += 1
+    raise GeminiError(last)
 
 
 _NUM = re.compile(r"\d[\d,]*(?:\.\d+)?")
+_NUM_UNIT = re.compile(r"(\d[\d,]*(?:\.\d+)?)\s*(%p|%|명|배)?")
 _EMOJI = re.compile("[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F\u200D]")
+_MODELS = ("로지스틱", "의사결정나무", "신경망")
+
+
+def _norm(n: str) -> str:
+    """숫자 표기를 비교할 수 있게 맞춤: 쉼표를 빼고 소수점 아래 끝의 0을 지움 (0.50 → 0.5, 9.0 → 9)"""
+    n = n.replace(",", "").rstrip(".")
+    if "." in n:
+        n = n.rstrip("0").rstrip(".")
+    return n or "0"
 
 
 def _numbers(text: str) -> set[str]:
-    return {n.replace(",", "").rstrip(".") for n in _NUM.findall(text)}
+    return {_norm(n) for n in _NUM.findall(text)}
 
 
-def _clean_sentence_list(text: str, allowed: set[str]) -> tuple[str, int]:
-    """문장 단위로 확인: 보고서에 없는 숫자나 쓰지 않는 표현이 있으면 그 문장을 뺀다. (남은 글, 뺀 문장 수)"""
-    text = _EMOJI.sub("", str(text)).replace("**", "").replace("#", "").strip()
-    kept, dropped = [], 0
-    for sent in re.split(r"(?<=[.!?。])\s+|\n+", text):
-        sent = sent.strip()
-        if not sent:
-            continue
-        nums = {n for n in _numbers(sent) if not (n.isdigit() and int(n) <= 12)}      # 1~12 같은 작은 수(단계, 개월, 가지 수)는 허용
-        if (nums - allowed) or any(b in sent for b in BANNED):
-            dropped += 1
-            continue
-        kept.append(sent)
-    return " ".join(kept), dropped
+def _unit_map(text: str) -> dict:
+    """글에 나온 숫자마다 어떤 단위와 함께 쓰였는지: {'22.12': {'%'}, '5180': {'명', ''}}"""
+    out: dict = {}
+    for n, u in _NUM_UNIT.findall(text):
+        out.setdefault(_norm(n), set()).add(u or "")
+    return out
 
 
-def parse_ai(raw: str, doc: dict, fallback: dict) -> tuple[dict, int]:
-    """Gemini 답(JSON)을 읽고 확인한 뒤, 빠진 부분은 기본 해석으로 채운다. 반환: (해석, 뺀 문장 수)"""
+def _split(text: str) -> list[str]:
+    text = _EMOJI.sub("", str(text)).replace("**", "").replace("#", "").replace("`", "").strip()
+    return [x.strip() for x in re.split(r"(?<=[.!?。])\s+|\n+", text) if x.strip()]
+
+
+def check_sentence(sent: str, units: dict, doc: dict) -> str | None:
+    """해석 문장 하나를 검사한다. 문제가 없으면 None, 있으면 빼는 이유를 돌려준다."""
+    if any(b in sent for b in BANNED):
+        return "쓰지 않는 표현"
+    if any(w in sent for w in OVERCLAIM):
+        return "과장 표현"
+    for n, u in _NUM_UNIT.findall(sent):
+        k = _norm(n)
+        if u in ("%", "%p", "배"):
+            if u not in units.get(k, ()):
+                return "보고서에 없는 숫자"                    # 비율·배수는 같은 단위로 보고서에 있어야 함
+        elif k.isdigit() and int(k) <= 12:
+            continue                                         # 1~12 같은 작은 수(단계, 개월, 가지 수)는 허용
+        elif k not in units or units[k] <= {"%", "%p", "배"}:
+            return "보고서에 없는 숫자"                        # 보고서에 없거나, 비율로만 나온 숫자를 인원·금액처럼 쓴 경우
+    if re.search(r"절감|절약|아끼|아꼈|아낄|아낍|이득|이익|수익", sent) and not any(h in sent for h in ("예상", "기대", "가정")):
+        return "예상값을 실제처럼 표현"
+    if EFFECT.search(sent) and not any(h in sent for h in HEDGE):
+        return "효과를 단정"
+    S = doc["v"]["S"]
+    if "제안 방식" in sent and S["diff"] <= 0 and re.search(r"더 큽|더 많|더 높|우수|유리|효과적|낫습니다|앞섭|앞서", sent) and "않" not in sent:
+        return "결과와 반대"
+    if "현재 방식" in sent and S["diff"] > 0 and re.search(r"현재 방식[이가은는]? ?(더 큽|더 낫|더 유리|더 우수|앞섭|앞서)", sent):
+        return "결과와 반대"
+    chosen = doc["v"]["chosen"]
+    if ("최종" in sent or "골랐" in sent or "선택" in sent) and not any(mn in sent for mn in _MODELS if mn in chosen) and any(mn in sent for mn in _MODELS if mn not in chosen):
+        return "최종 모형이 다름"
+    return None
+
+
+def parse_ai(raw: str, doc: dict) -> tuple[dict, list]:
+    """Gemini 답(JSON)을 읽어 부분별 문장 목록으로 만들고, 한 문장씩 검사해 통과한 문장만 남긴다.
+    반환: (부분 이름 → 문장 목록, 뺀 문장과 이유 목록). 부분 이름: headline, summary/0.., sections/data.., actions/0.."""
     s = raw.strip()
     a, b = s.find("{"), s.rfind("}")
     if a < 0 or b <= a:
@@ -446,45 +586,346 @@ def parse_ai(raw: str, doc: dict, fallback: dict) -> tuple[dict, int]:
         ai = json.loads(s[a:b + 1])
     except Exception:
         raise GeminiError("Gemini 답을 읽을 수 없습니다(형식이 다름).")
-    allowed = _numbers(json.dumps(ai_facts(doc), ensure_ascii=False))
-    dropped = 0
-    out = dict(fallback)
-
-    def take(val):
-        nonlocal dropped
-        t, d = _clean_sentence_list(val, allowed)
-        dropped += d
-        return t
-
-    h = take(ai.get("headline", ""))
-    out["headline"] = h or fallback["headline"]
-    summ = [t for t in (take(x) for x in (ai.get("summary") or []) if isinstance(x, str)) if t]
-    out["summary"] = summ[:5] if len(summ) >= 2 else fallback["summary"]
-    secs = dict(fallback["sections"])
+    if not isinstance(ai, dict):
+        raise GeminiError("Gemini 답을 읽을 수 없습니다(형식이 다름).")
+    units = _unit_map(json.dumps(ai_facts(doc), ensure_ascii=False))
+    raw_parts = {"headline": ai.get("headline", "")}
+    for i, x in enumerate([x for x in (ai.get("summary") or []) if isinstance(x, str)][:5]):
+        raw_parts[f"summary/{i}"] = x
+    secs = ai.get("sections") if isinstance(ai.get("sections"), dict) else {}
     for k in SECTION_IDS:
-        t = take((ai.get("sections") or {}).get(k, ""))
-        if t:
-            secs[k] = t
-    out["sections"] = secs
-    acts = [t for t in (take(x) for x in (ai.get("actions") or []) if isinstance(x, str)) if t]
-    out["actions"] = acts[:4] if len(acts) >= 2 else fallback["actions"]
+        raw_parts[f"sections/{k}"] = secs.get(k, "") if isinstance(secs.get(k, ""), str) else ""
+    for i, x in enumerate([x for x in (ai.get("actions") or []) if isinstance(x, str)][:4]):
+        raw_parts[f"actions/{i}"] = x
+    parts, dropped = {}, []
+    for name, txt in raw_parts.items():
+        keep = []
+        for sent in _split(txt):
+            why = check_sentence(sent, units, doc)
+            if why:
+                dropped.append((name, why, sent))
+            else:
+                keep.append(sent)
+        parts[name] = keep
+    return parts, dropped
+
+
+def verify_prompt(doc: dict, sents: list[str]) -> str:
+    return (
+        "당신은 분석 보고서의 문장을 검수하는 사람입니다. 아래 [문장]은 [분석 결과]를 풀어 쓴 해석입니다.\n"
+        "문장마다 [분석 결과]만으로 뒷받침되는지 판정해 주세요. 아래 중 하나라도 해당하면 '문제 있음'입니다.\n"
+        " - [분석 결과]에 없는 사실이나 숫자를 말한다.\n"
+        " - [분석 결과]와 다르거나 반대되는 내용이다(숫자가 가리키는 대상이 다른 경우 포함).\n"
+        " - 결과를 실제보다 좋게 부풀리거나 단정한다.\n"
+        " - 예상값을 실제 성과처럼 말하거나, 연락하면 연체가 줄어든다고 단정한다.\n"
+        "문제가 없는 문장은 적지 않습니다. 아래 JSON 형식으로만 답합니다.\n"
+        '{"bad": [{"no": 문장 번호, "why": "이유를 짧게"}]}\n\n'
+        "[문장]\n" + "\n".join(f"{i + 1}. {x}" for i, x in enumerate(sents)) + "\n\n"
+        "[분석 결과]\n" + json.dumps(ai_facts(doc), ensure_ascii=False, indent=1))
+
+
+def verify_ai(parts: dict, doc: dict, key: str, model: str, base: str = GEMINI_URL, log: list | None = None) -> tuple[dict, list]:
+    """두 번째 확인: 통과한 문장을 Gemini에 다시 보내 근거 없는 문장·과장된 문장을 골라 내게 한다.
+    반환: (남은 문장, 뺀 문장과 이유). 확인 요청이 실패하면 GeminiError."""
+    flat = [(name, i) for name, lst in parts.items() for i in range(len(lst))]
+    if not flat:
+        return parts, []
+    raw, _ = call_gemini(verify_prompt(doc, [parts[n][i] for n, i in flat]), key, model, base=base, log=log, waits=(2,), budget=60.0)
+    a, b = raw.find("{"), raw.rfind("}")
+    try:
+        bad = json.loads(raw[a:b + 1]).get("bad", []) if a >= 0 and b > a else None
+    except Exception:
+        bad = None
+    if not isinstance(bad, list):
+        raise GeminiError("확인 답을 읽을 수 없습니다(형식이 다름).")
+    bad_no = {}
+    for x in bad:
+        try:
+            bad_no[int(x["no"]) - 1] = str(x.get("why", ""))[:80]
+        except Exception:
+            continue
+    out, dropped = {n: [] for n in parts}, []
+    for j, (name, i) in enumerate(flat):
+        if j in bad_no:
+            dropped.append((name, "확인에서 걸림: " + bad_no[j], parts[name][i]))
+        else:
+            out[name].append(parts[name][i])
     return out, dropped
 
 
-def gemini_text(doc: dict, key: str, model: str = GEMINI_MODEL, base: str = GEMINI_URL) -> tuple[dict, str]:
-    """Gemini 해석을 만든다. 반환: (해석, 상태 설명). 실패하면 GeminiError."""
+def assemble(parts: dict, fallback: dict) -> tuple[dict, int]:
+    """통과한 문장으로 해석을 짜 맞춘다. 문장이 모자란 부분은 기본 해석을 쓴다. 반환: (해석, AI 문장을 쓴 부분의 수)"""
+    out, used = dict(fallback), 0
+    if parts.get("headline"):
+        out["headline"], used = parts["headline"][0], used + 1
+    summ = [" ".join(v) for k, v in sorted(parts.items()) if k.startswith("summary/") and v]
+    if len(summ) >= 2:
+        out["summary"], used = summ, used + 1
+    secs = dict(fallback["sections"])
+    for k in SECTION_IDS:
+        if parts.get(f"sections/{k}"):
+            secs[k], used = " ".join(parts[f"sections/{k}"]), used + 1
+    out["sections"] = secs
+    acts = [" ".join(v) for k, v in sorted(parts.items()) if k.startswith("actions/") and v]
+    if len(acts) >= 2:
+        out["actions"], used = acts, used + 1
+    return out, used
+
+
+def gemini_text(doc: dict, key: str, model: str = GEMINI_MODEL, base: str = GEMINI_URL, verify: bool = True) -> tuple[dict, dict]:
+    """Gemini 해석을 만든다. 반환: (해석, 점검 정보). 해석을 하나도 쓰지 못하면 GeminiError.
+    점검 정보는 화면에 드러내지 않는 기록이다: 쓴 모델, 요청 기록, 뺀 문장과 이유, 두 번째 확인 결과."""
     fallback = rule_text(doc)
-    raw, used = call_gemini(make_prompt(doc), key, model or GEMINI_MODEL, base=base)
-    text, dropped = parse_ai(raw, doc, fallback)
-    text["by"], text["ai"] = f"AI 해석 · Gemini ({used})", True
-    note = f"Gemini({used})가 해석을 작성했습니다."
-    if dropped:
-        note += f" 보고서에 없는 숫자나 쓰지 않는 표현이 들어간 문장 {dropped}개는 빼고, 빈 곳은 기본 해석으로 채웠습니다."
-    return text, note
+    log: list = []
+    info = dict(model=None, log=log, dropped=[], verify="안 함", used=0)
+    try:
+        raw, used_model = call_gemini(make_prompt(doc), key, model or GEMINI_MODEL, base=base, log=log)
+        info["model"] = used_model
+        parts, dropped = parse_ai(raw, doc)
+        info["dropped"] = dropped
+        if verify:
+            try:
+                parts, more = verify_ai(parts, doc, key, used_model, base=base, log=log)
+                info["dropped"] = dropped + more
+                info["verify"] = f"완료 (걸린 문장 {len(more)}개)"
+            except GeminiError as e:
+                info["verify"] = f"실패: {e}"
+        text, n_used = assemble(parts, fallback)
+    except GeminiError as e:
+        e.info = info
+        raise
+    info["used"] = n_used
+    if n_used == 0:
+        e = GeminiError("검사를 통과한 문장이 없어 기본 해석을 썼습니다.")
+        e.info = info
+        raise e
+    text["ai"] = True
+    return text, info
 
 
 # ══════════════════════════════════════════════════════════════
-# 4. HTML 보고서
+# 4. 표 전체: 단계별 표를 빠짐없이 모아 엑셀 파일과 보고서 부록으로 만든다
+# ══════════════════════════════════════════════════════════════
+def build_tables(doc: dict, T: dict, D: dict, C: dict, cfg: dict, setup: dict, conv, unit: str, money_fmt: str = "{:,.2f}") -> list[dict]:
+    """단계별 표를 모두 모은다. conv(v) = 금액을 화면 단위의 '숫자'로 바꾸는 함수.
+    각 표: sheet(엑셀 시트 이름), title, step, df, kinds(열별 표시 방식), body(보고서 본문에 이미 있는 표인지)"""
+    v, S = doc["v"], doc["v"]["S"]
+    F, y = T["F_tr"], T["y_tr"]
+    y_te, e_te, p_te = T["y_te"].values, T["e_te"], D["p_te"]
+    out = []
+
+    def add(sheet, title, step, df, kinds=None, body=False):
+        out.append(dict(sheet=sheet, title=title, step=step, df=df.reset_index(drop=True), kinds=kinds or {}, body=body, money_fmt=money_fmt))
+
+    def from_block(sec_id, prefix):
+        b = next(b for s in doc["sections"] if s["id"] == sec_id for b in s["blocks"] if b.get("title", "").startswith(prefix))
+        return pd.DataFrame(b["rows"], columns=b.get("head") or ["항목", "값"])
+
+    add("1 데이터 분할", f"데이터 분할 (학습 : 검증 : 평가 = {v['split']}, 층화 추출)", "1단계",
+        pd.DataFrame([[nm, role, len(yy), int(yy.sum()), float(yy.mean())] for nm, role, yy in
+                      [("학습용(Train)", "모형 학습, 탐색, 전처리 값 계산", T["y_tr"]), ("검증용(Valid)", "모형·설정·cut-off 선택", T["y_va"]), ("평가용(Test)", "마지막에 한 번만 확인", T["y_te"])]],
+                     columns=["세트", "역할", "고객 수", "연체 고객", "연체율"]), {"고객 수": "int", "연체 고객": "int", "연체율": "pct"}, body=True)
+
+    ov = core.var_overview(T["R_tr"], F, setup["features"])
+    ov["정답과의 상관계수"] = ov["변수"].map(v["corr"])
+    add("2 변수 목록", f"모형에 넣은 변수 {len(setup['features'])}개 (학습용 기준)", "2~3단계", ov,
+        {"결측 수": "int", "결측 비율": "pct", "고유값 수": "int", "정답과의 상관계수": "f2"})
+    add("2 연체 개월별 연체율", "최근 달 연체 개월별 다음 달 연체율 (학습용)", "2단계", v["pay0"][["구간", "고객 수", "연체율"]].rename(columns={"구간": "최근 달 연체 개월"}),
+        {"고객 수": "int", "연체율": "pct"})
+    add("2 주목할 고객군", "주목할 고객군: 지금은 연체가 아닌데 연체율이 높은 집단 (학습용)", "2단계", pd.DataFrame(v["seg"]),
+        {"고객 수": "int", "연체율": "pct", "지금 정상인 고객 평균 대비": "f2"}, body=True)
+    add("3 전처리 요약", "전처리 요약 (대체값·평균·표준편차는 학습용에서만 계산)", "3단계", from_block("prep", "전처리 요약"), body=True)
+    add("3 비용 효과 가정", "비용·효과 가정", "3단계", from_block("prep", "비용·효과 가정"), body=True)
+
+    sm = D["summary"].copy()
+    sm["평가용 AUC"] = sm["key"].map(v["auc_te"])
+    sm["검증용 예상 절감액"] = conv(sm["검증용 예상 절감액"])
+    sm["선택"] = np.where(sm["key"] == D["chosen"], "최종 선택", "")
+    add("4 세 모형 비교", f"세 모형 비교 (선택은 검증용으로만, 금액 단위: {unit})", "4단계",
+        sm[["모형", "선택 설정", "검증용 AUC", "평가용 AUC", "검증용 예상 절감액", "선택"]].rename(columns={"검증용 예상 절감액": f"검증용 예상 절감액({unit})"}),
+        {"검증용 AUC": "f4", "평가용 AUC": "f4", f"검증용 예상 절감액({unit})": "money"}, body=True)
+    met = {c: "f2" for c in ["정확도", "정밀도", "민감도(재현율)", "재현율(민감도)", "특이도", "F1"]} | {"AUC": "f4"}
+    add("4 모형별 성과", "세 모형의 학습용·평가용 성과 (cut-off 0.50)", "4단계", D["perf"], met)
+    add("4 최종 모형 성과", f"최종 모형 {v['chosen']}의 학습용·검증용·평가용 성과와 혼동행렬", "4단계", core.final_table(T, D),
+        met | {c: "int" for c in ["고객 수", "TP", "FN", "FP", "TN"]})
+    coef = pd.Series(T["best"]["logit"]["_est"].coef_[0], index=T["columns"])
+    coef = coef.reindex(coef.abs().sort_values(ascending=False).index)
+    add("4 로지스틱 계수", "로지스틱 회귀의 표준화 계수 전체 (절댓값이 큰 순서)", "4단계",
+        pd.DataFrame({"변수": [core.kor(k) for k in coef.index], "방향": np.where(coef.to_numpy() >= 0, "연체 확률을 올림", "연체 확률을 내림"), "계수": coef.to_numpy()}), {"계수": "f2"})
+
+    fine = S["fine"].copy()
+    fine["총 예상 비용"] = conv(fine["총 예상 비용"])
+    add("5 cut-off별 비교", f"cut-off별 지표와 총 예상 비용 (검증용 {len(D['p_va']):,}명, 비용이 가장 낮은 cut-off {S['cut']:.2f})", "5단계",
+        fine.rename(columns={"총 예상 비용": f"총 예상 비용({unit})"}),
+        {"cut-off": "f2", "개별 안내 인원": "int", "놓친 연체(FN)": "int", "헛된 안내(FP)": "int", f"총 예상 비용({unit})": "money"} | met)
+    keys = ["문자 인원", "개별 안내 인원", "개별 안내 중 실제 연체", "막은 손실", "연락 비용", "예상 절감액"]
+    cmp = pd.DataFrame([{"방식": nm, **{k: r[k] for k in keys}} for nm, r in [("현재 방식", S["cur"]), ("제안 방식", S["new"])]])
+    for c in keys[3:]:
+        cmp[c] = conv(cmp[c])
+    add("5 전략 비교", f"현재 방식과 제안 방식 (평가용 {S['n_te']:,}명, 개별 안내 {S['K']:,}명 한도)", "5단계", cmp.rename(columns={c: f"{c}({unit})" for c in keys[3:]}),
+        {c: "int" for c in keys[:3]} | {f"{c}({unit})": "money" for c in keys[3:]}, body=True)
+    rows = []
+    pay0 = T["F_te"]["PAY_0_RAW"].values
+    for pc in [1, 2, 3, 5, 8, 10, 15]:
+        kk = max(1, int(round(len(y_te) * pc / 100)))
+        a = core.realized_saving(y_te, e_te, *core.current_plan(pay0, e_te, kk), C)["예상 절감액"]
+        b = core.realized_saving(y_te, e_te, *core.make_plan(p_te, e_te, C, kk), C)["예상 절감액"]
+        rows.append([f"고객의 {pc}%", kk, conv(a), conv(b), conv(b - a)])
+    add("5 안내 인원별 절감액", "개별 안내 가능 인원이 달라지면 (평가용, 예상 절감액)", "5단계",
+        pd.DataFrame(rows, columns=["개별 안내 한도", "개별 안내 가능 인원", f"현재 방식({unit})", f"제안 방식({unit})", f"차이({unit})"]),
+        {"개별 안내 가능 인원": "int", f"현재 방식({unit})": "money", f"제안 방식({unit})": "money", f"차이({unit})": "money"})
+    add("5 가정을 바꾸면", "가정을 바꾸면 (평가용, 예상 절감액)", "5단계",
+        pd.DataFrame([[nm, conv(a), conv(b), conv(d)] for nm, a, b, d in S["sens"]], columns=["가정", f"현재 방식({unit})", f"제안 방식({unit})", f"차이({unit})"]),
+        {f"현재 방식({unit})": "money", f"제안 방식({unit})": "money", f"차이({unit})": "money"}, body=True)
+
+    mo = v.get("month")
+    if mo and mo.get("full") is not None:
+        full = mo["full"].copy()
+        for c in ["최근 청구액", "개별 안내 기대 절감액"]:
+            full[c] = conv(full[c])
+        full = full.rename(columns={"최근 청구액": f"최근 청구액({unit})", "개별 안내 기대 절감액": f"개별 안내 기대 절감액({unit})"})
+        add("6 이번 달 관리 명단", f"이번 달 관리 명단 전체 · {v['month_name']} ({len(full):,}명, 개별 안내 기대 절감액이 큰 순서)", "6단계", full,
+            {"순위": "int", "연체 확률": "pct", "손익분기 확률": "pct", f"최근 청구액({unit})": "money", f"개별 안내 기대 절감액({unit})": "money"})
+        add("6 분포 변화 점검", f"분포 변화 점검 (PSI, 판정: {mo['verdict']})", "6단계", mo["psi"], {"PSI": "f2"})
+    return out
+
+
+def _fmt(val, kind: str, money_fmt: str = "{:,.2f}") -> str:
+    if val is None or (isinstance(val, float) and np.isnan(val)):
+        return ""
+    if kind == "int":
+        return f"{int(val):,}"
+    if kind == "pct":
+        return f"{val:.2%}"
+    if kind == "f2":
+        return f"{val:,.2f}"
+    if kind == "f4":
+        return f"{val:.4f}"
+    if kind == "money":
+        return money_fmt.format(val)
+    return str(val)
+
+
+def appendix_blocks(tables: list[dict]) -> list[dict]:
+    """보고서 부록에 넣을 표: 본문에 없는 표 전체. 이번 달 명단은 개별 안내 대상만 넣는다(전체는 엑셀 파일)."""
+    blocks = []
+    for t in tables:
+        if t["body"]:
+            continue
+        df, title = t["df"], t["title"]
+        if t["sheet"].startswith("6 이번 달 관리 명단"):
+            df = df[df["연락 단계"] == "개별 안내"]
+            if not len(df):
+                continue
+            title = f"이번 달 개별 안내 대상 전체 ({len(df):,}명, 기대 절감액이 큰 순서). 문자 대상을 포함한 전체 명단은 엑셀 파일에 있습니다."
+        kinds = t["kinds"]
+        rows = [[_fmt(val, kinds.get(c, "text"), t["money_fmt"]) for c, val in zip(df.columns, r)] for r in df.itertuples(index=False, name=None)]
+        blocks.append(dict(type="table", title=f"[{t['step']}] {title}", head=list(df.columns), rows=rows,
+                           align="".join("r" if kinds.get(c) in ("int", "pct", "f2", "f4", "money") else "l" for c in df.columns), wide=True, small=True))
+    return blocks
+
+
+def to_xlsx(doc: dict, text: dict, tables: list[dict]) -> bytes:
+    """표 전체를 엑셀 파일로. 첫 시트는 요약(핵심 지표·현황·해석), 그 뒤로 표마다 시트 하나."""
+    from openpyxl import Workbook
+    from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+    from openpyxl.utils import get_column_letter
+
+    FONT = "맑은 고딕"
+    head_fill, head_font = PatternFill("solid", fgColor="E6F3FD"), Font(name=FONT, bold=True, color="16324A", size=10)
+    base, bold = Font(name=FONT, size=10), Font(name=FONT, size=10, bold=True)
+    line = Border(bottom=Side(style="thin", color="D9E4EE"))
+    numfmt = {"int": "#,##0", "pct": "0.00%", "f2": "#,##0.00", "f4": "0.0000"}
+
+    def put(ws, r, c, val, font=base, fmt=None, wrap=False, fill=None):
+        if isinstance(val, (np.integer,)):
+            val = int(val)
+        elif isinstance(val, (np.floating,)):
+            val = None if np.isnan(val) else float(val)
+        elif val is not None and not isinstance(val, (int, float, str, bool)):
+            val = str(val)
+        cell = ws.cell(row=r, column=c, value=val)
+        if isinstance(val, str) and val[:1] in ("=", "+", "-", "@"):
+            cell.data_type = "s"                          # 올린 파일의 글자가 엑셀 수식으로 실행되지 않게 글자로 고정
+        cell.font = font
+        if fmt:
+            cell.number_format = fmt
+        if wrap:
+            cell.alignment = Alignment(wrap_text=True, vertical="top")
+        if fill:
+            cell.fill = fill
+        return cell
+
+    def width(s) -> float:
+        return sum(2.0 if ord(ch) > 0x2E80 else 1.1 for ch in str(s))
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "요약"
+    ws.sheet_view.showGridLines = False
+    ws.column_dimensions["A"].width, ws.column_dimensions["B"].width, ws.column_dimensions["C"].width = 30, 46, 60
+    put(ws, 1, 1, f"{doc['title']} {doc['sub']}", Font(name=FONT, size=15, bold=True, color="16324A"))
+    put(ws, 2, 1, f"{doc['data_name']} · {doc['made_at']} (KST) · 연체 예방 우선관리 웹앱에서 작성" + (f" · {doc['author']}" if doc.get("author") else ""), Font(name=FONT, size=9, color="5D6B79"))
+    r = 4
+
+    def section(title, head, rows, wrap_col=None):
+        nonlocal r
+        put(ws, r, 1, title, Font(name=FONT, size=11, bold=True, color="1F6FB5")); r += 1
+        for j, h in enumerate(head):
+            put(ws, r, j + 1, h, head_font, fill=head_fill)
+        r += 1
+        for row in rows:
+            for j, val in enumerate(row):
+                cell = put(ws, r, j + 1, val, bold if j == 0 and len(row) > 1 else base, wrap=(wrap_col == j))
+                cell.border = line
+            if wrap_col is not None:
+                ws.row_dimensions[r].height = max(15, 15 * (1 + int(width(row[wrap_col]) // (118 if wrap_col == 0 else 100 if wrap_col == 2 else 86))))
+            r += 1
+        r += 1
+
+    section("핵심 지표", ["지표", "값", "기준"], [list(k) for k in doc["kpis"]])
+    section("분석 현황", ["항목", "내용"], [list(k) for k in doc["snapshot"]])
+    ws.merge_cells(start_row=r + 1, start_column=1, end_row=r + 1, end_column=3)
+    section("핵심 요약", ["결론"], [[text["headline"]]], wrap_col=0)
+    ws.row_dimensions[r - 2].height = 32
+    for srow in text["summary"]:
+        ws.merge_cells(start_row=r, start_column=1, end_row=r, end_column=3)
+        put(ws, r, 1, "· " + srow, wrap=True); ws.row_dimensions[r].height = max(15, 15 * (1 + int(width(srow) // 118))); r += 1
+    r += 1
+    section("주요 판단 근거", ["번호", "근거", "내용"], [[i + 1, t_, x_] for i, (t_, x_) in enumerate(doc["reasons"])], wrap_col=2)
+    section("단계별 해석", ["단계", "구분", "해석"], [[s["step"].split(" (")[0], s["title"], text["sections"].get(s["id"], "")] for s in doc["sections"]], wrap_col=2)
+    section("이번 달에 할 일", ["순서", "할 일"], [[i + 1, a] for i, a in enumerate(text["actions"])], wrap_col=1)
+    section("유의사항", ["번호", "내용"], [[i + 1, n] for i, n in enumerate(doc["notes"])], wrap_col=1)
+    section("이 파일에 들어 있는 표", ["시트", "표 제목", "단계"], [[t["sheet"], t["title"], t["step"]] for t in tables])
+
+    for t in tables:
+        w = wb.create_sheet(re.sub(r"[\[\]:*?/\\]", " ", t["sheet"])[:31])
+        df, kinds = t["df"], t["kinds"]
+        put(w, 1, 1, t["title"], Font(name=FONT, size=11, bold=True, color="16324A"))
+        put(w, 2, 1, f"{t['step']} · {doc['data_name']} · {doc['made_at']} (KST)", Font(name=FONT, size=9, color="5D6B79"))
+        for j, c in enumerate(df.columns):
+            cell = put(w, 4, j + 1, c, head_font, fill=head_fill)
+            cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        mf = "#,##0" if t["money_fmt"] == "{:,.0f}" else "#,##0.00"
+        widths = [width(c) for c in df.columns]
+        for i, row in enumerate(df.itertuples(index=False, name=None)):
+            for j, val in enumerate(row):
+                k = kinds.get(df.columns[j], "text")
+                put(w, 5 + i, j + 1, val, fmt=mf if k == "money" else numfmt.get(k))
+                if i < 400:
+                    widths[j] = max(widths[j], width(_fmt(val, k, t["money_fmt"])))
+        for j, wd in enumerate(widths):
+            w.column_dimensions[get_column_letter(j + 1)].width = min(max(wd + 3, 9), 70)
+        w.freeze_panes = "A5"
+        if len(df) > 20:
+            w.auto_filter.ref = f"A4:{get_column_letter(len(df.columns))}{4 + len(df)}"
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+# ══════════════════════════════════════════════════════════════
+# 5. HTML 보고서
 # ══════════════════════════════════════════════════════════════
 def esc(s) -> str:
     return _html.escape(str(s), quote=True)
@@ -517,8 +958,11 @@ h2 .step{margin-left:auto;font-size:11px;font-weight:500;color:#5d6b79}
 .sum{border:1px solid #cfe5f7;border-radius:6px;background:#f6fbff;padding:12px 16px}
 .sum .hl{font-size:15.5px;font-weight:800;color:#16324a;margin:0 0 6px;line-height:1.45}
 .sum ul{margin:0;padding-left:18px}.sum li{margin:3px 0}
-.by{display:inline-block;margin-bottom:6px;padding:2px 9px;border-radius:999px;font-size:10.5px;font-weight:700;background:#16324a;color:#fff}
-.by.rule{background:#7b8794}
+.rs{display:grid;grid-template-columns:1fr 1fr;gap:10px}.rs div{border:1px solid #cfe5f7;border-radius:6px;padding:9px 12px;background:#fff}
+.rs b{display:block;color:#16324a;margin-bottom:3px}.rs i{display:inline-flex;align-items:center;justify-content:center;width:18px;height:18px;border-radius:4px;background:#16324a;color:#fff;font-style:normal;font-weight:700;font-size:10.5px;margin-right:6px}
+.gl td:first-child{white-space:nowrap;font-weight:700;color:#16324a;width:150px}.gl td{font-size:11px;color:#3b4a59}
+.stack>div{margin-bottom:12px}
+.apx table{font-size:10.5px}.apx th{white-space:normal}.apx .bt{margin-top:12px}.apx .x{overflow-x:auto}
 .bt{font-size:12px;font-weight:700;color:#16324a;margin:0 0 4px}
 table{width:100%;border-collapse:collapse;font-size:12px}
 th{background:#eef6fd;color:#16324a;font-weight:700;border-top:1.5px solid #16324a;border-bottom:1px solid #b9d9f3;padding:5px 7px;text-align:left;white-space:nowrap}
@@ -538,7 +982,7 @@ svg text{font-family:inherit}
 section{break-inside:avoid}
 @page{size:A4;margin:11mm}
 @media print{body{background:#fff;font-size:11px}.page{margin:0;border:0;max-width:none}.btn{display:none}.kpi .v{font-size:14px}h2{margin-top:14px}}
-@media (max-width:760px){.kpis{grid-template-columns:repeat(2,1fr)}.two,.grid,.act{grid-template-columns:1fr}.top{flex-direction:column}.meta{text-align:left}}
+@media (max-width:760px){.kpis{grid-template-columns:repeat(2,1fr)}.two,.grid,.act,.rs{grid-template-columns:1fr}.top{flex-direction:column}.meta{text-align:left}}
 """
 
 
@@ -566,7 +1010,7 @@ def _svg_hbar(b: dict) -> str:
 
 
 def _html_block(b: dict) -> str:
-    cls = " class='wide'" if b.get("wide") or b["type"] in ("tags", "note") else ""
+    cls = " class='wide x'" if b.get("small") else " class='wide'" if b.get("wide") or b["type"] in ("tags", "note") else ""
     t = f"<p class='bt'>{esc(b['title'])}</p>" if b.get("title") else ""
     if b["type"] == "kv":
         body = "<table class='kv'>" + "".join(f"<tr><td>{esc(k)}</td><td>{esc(v)}</td></tr>" for k, v in b["rows"]) + "</table>"
@@ -588,7 +1032,6 @@ def _html_block(b: dict) -> str:
 
 
 def to_html(doc: dict, text: dict) -> str:
-    by_cls = "by" if text.get("ai") else "by rule"
     kpis = "".join(f"<div class='kpi{' main' if i == 0 else ''}'><div class='l'>{esc(a)}</div><div class='v'>{esc(b)}</div><div class='s'>{esc(c)}</div></div>" for i, (a, b, c) in enumerate(doc["kpis"]))
     snap = "<table class='kv'>" + "".join(f"<tr><td>{esc(k)}</td><td>{esc(v)}</td></tr>" for k, v in doc["snapshot"]) + "</table>"
     secs = ""
@@ -597,6 +1040,10 @@ def to_html(doc: dict, text: dict) -> str:
         secs += (f"<section><h2><span class='no'>{esc(s['no'])}</span>{esc(s['title'])}<span class='en'>{esc(s['en'])}</span><span class='step'>{esc(s['step'])}</span></h2>"
                  f"<div class='grid'>{blocks}</div><div class='cmt'><b>해석</b>{esc(text['sections'].get(s['id'], ''))}</div></section>")
     acts = "".join(f"<div><i>{i + 1}</i>{esc(a)}</div>" for i, a in enumerate(text["actions"]))
+    apx = ""
+    if doc.get("appendix"):
+        apx = ("<section style='break-inside:auto'><h2><span class='no'>B</span>부록: 전체 표<span class='en'>Appendix</span><span class='step'>본문에 싣지 않은 단계별 표 전체</span></h2>"
+               "<div class='grid apx'>" + "".join(_html_block(b) for b in doc["appendix"]) + "</div></section>")
     author = f"<br>작성 {esc(doc['author'])}" if doc.get("author") else ""
     return f"""<!DOCTYPE html>
 <html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
@@ -608,22 +1055,32 @@ def to_html(doc: dict, text: dict) -> str:
 <div class="meta"><b>{esc(doc['made_at'])} (KST)</b>연체 예방 우선관리 웹앱에서 작성{author}<br><button class="btn" onclick="window.print()">PDF로 저장(인쇄)</button></div></div>
 <div class="kpis">{kpis}</div>
 <div class="body">
+<section><h2><span class='no'>O</span>분석 개요<span class='en'>Overview</span><span class='step'>제안 방식과 현재 방식</span></h2><div class="grid">{_html_block(doc['overview'])}</div></section>
+<section><h2><span class='no'>K</span>주요 지표<span class='en'>Key Indicators</span><span class='step'>학습용 · 검증용 · 평가용</span></h2><div class="grid">{_html_block(doc['highlight'])}</div></section>
 <div class="two">
-<section><h2><span class='no'>S</span>핵심 요약<span class='en'>Analysis Summary</span></h2>
-<div class="sum"><span class="{by_cls}">{esc(text['by'])}</span><p class="hl">{esc(text['headline'])}</p><ul>{''.join(f'<li>{esc(x)}</li>' for x in text['summary'])}</ul></div></section>
+<section><h2><span class='no'>S</span>분석 의견<span class='en'>Opinion</span></h2>
+<div class="sum"><p class="hl">{esc(text['headline'])}</p><ul>{''.join(f'<li>{esc(x)}</li>' for x in text['summary'])}</ul></div></section>
 <section><h2><span class='no'>i</span>분석 현황<span class='en'>Snapshot</span></h2>{snap}</section>
 </div>
+<section><h2><span class='no'>R</span>주요 판단 근거<span class='en'>Key Considerations</span></h2>
+<div class="rs">{''.join(f"<div><b><i>{i + 1}</i>{esc(t)}</b>{esc(x)}</div>" for i, (t, x) in enumerate(doc['reasons']))}</div></section>
+<section><h2><span class='no'>C</span>결론이 달라지는 조건<span class='en'>What Could Change the Conclusion</span></h2>
+<div class="stack">{_html_block(doc['triggers'])}{_html_block(doc['watch'])}</div></section>
 {secs}
 <section><h2><span class='no'>A</span>이번 달에 할 일<span class='en'>Action</span></h2><div class="act">{acts}</div></section>
+{apx}
+<section><h2><span class='no'>D</span>지표와 용어의 정의<span class='en'>Definitions</span></h2>
+<table class="gl">{''.join(f"<tr><td>{esc(a)}</td><td>{esc(b)}</td></tr>" for a, b in doc['glossary'])}</table></section>
 </div>
 <div class="foot"><b>유의사항</b><ul>{''.join(f'<li>{esc(n)}</li>' for n in doc['notes'])}</ul>
-<p style="margin:8px 0 0">해석 문장: {esc(text['by'])}. 표와 그래프의 숫자는 모두 웹앱이 계산한 값이며, 해석 문장에는 이 보고서에 있는 숫자만 쓰도록 확인했습니다.
-가정의 근거와 출처는 웹앱 7단계 '가정·한계·출처'에 있습니다.</p></div>
+<p style="margin:8px 0 0">표와 그래프의 숫자는 모두 웹앱이 계산한 값입니다. 해석 문장은 이 숫자를 바탕으로 자동으로 작성했으며, 보고서에 있는 숫자만 쓰도록 확인했습니다.
+가정의 근거와 출처는 웹앱 7단계 '가정·한계·출처'에 있습니다.</p>
+<p style="margin:6px 0 0">보고서의 순서는 국내 신용평가사 평가보고서의 구성(평가 개요, 주요 지표, 평가 의견, 주요 등급논리, 등급변동요인, 유의사항, 등급 정의)을 참고했습니다. 순서만 참고했으며, 이 보고서는 신용등급이나 신용평가 의견이 아닙니다.</p></div>
 </div></body></html>"""
 
 
 # ══════════════════════════════════════════════════════════════
-# 5. PDF 보고서 (fpdf2 + 나눔고딕. 둘 중 하나라도 없으면 pdf_ready()가 False → 화면에서 HTML만 제공)
+# 6. PDF 보고서 (fpdf2 + 나눔고딕. 둘 중 하나라도 없으면 pdf_ready()가 False → 화면에서 HTML만 제공)
 # ══════════════════════════════════════════════════════════════
 FONT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "fonts")
 
@@ -753,15 +1210,16 @@ def to_pdf(doc: dict, text: dict) -> bytes:
     def table(b):
         al = b.get("align", "l" * len(b["head"]))
         n = len(b["head"])
-        font("B", 7.6)
-        widths = [min(max([pdf.get_string_width(str(b["head"][i]))] + [pdf.get_string_width(str(r[i])) for r in b["rows"]]) + 4, 78) for i in range(n)]   # 내용 길이에 맞춘 열 너비(너무 긴 열은 줄바꿈)
-        font("", 7.6)
+        fs = 6.2 if b.get("small") else 7.6            # 부록의 넓은 표는 작은 글씨
+        font("B", fs)
+        widths = [min(max([pdf.get_string_width(str(b["head"][i]))] + [pdf.get_string_width(str(r[i])) for r in b["rows"][:300]]) + 4, 78) for i in range(n)]   # 내용 길이에 맞춘 열 너비(너무 긴 열은 줄바꿈)
+        font("", fs)
         pdf.set_fill_color(255, 255, 255)
         if len(b["rows"]) <= 12:                       # 짧은 표는 쪽이 바뀔 때 잘리지 않게
             need((len(b["rows"]) + 1) * 6.2 + 3)
         pdf.set_draw_color(*_rgb("#d9e4ee")); pdf.set_line_width(0.15)
         head_style = FontFace(emphasis="BOLD", color=_rgb(INK), fill_color=_rgb("#eef6fd"))
-        with pdf.table(col_widths=tuple(widths), width=W, align="LEFT", line_height=4.3, headings_style=head_style, borders_layout="HORIZONTAL_LINES",
+        with pdf.table(col_widths=tuple(widths), width=W, align="LEFT", line_height=3.6 if b.get("small") else 4.3, headings_style=head_style, borders_layout="HORIZONTAL_LINES",
                        text_align=tuple("RIGHT" if a == "r" else "LEFT" for a in al), padding=0.9, wrapmode="WORD", first_row_as_headings=True) as t:
             t.row([str(h) for h in b["head"]])
             for r in b["rows"]:
@@ -803,14 +1261,17 @@ def to_pdf(doc: dict, text: dict) -> bytes:
         pdf.multi_cell(W - 20, 4.4, txt, align="L", new_x=XPos.LMARGIN, new_y=YPos.NEXT, wrapmode="WORD")
         pdf.set_y(y + hh + 2)
 
-    # ── 핵심 요약 + 분석 현황 (두 단) ──
-    h2("S", "핵심 요약", "Analysis Summary")
+    # ── 분석 개요, 주요 지표 (신용평가 보고서의 평가 개요·주요 재무지표 자리) ──
+    h2("O", "분석 개요", "Overview", "제안 방식과 현재 방식")
+    block_title(doc["overview"]["title"]); table(doc["overview"])
+    h2("K", "주요 지표", "Key Indicators", "학습용 · 검증용 · 평가용")
+    block_title(doc["highlight"]["title"]); table(doc["highlight"])
+
+    # ── 분석 의견 + 분석 현황 (두 단) ──
+    h2("S", "분석 의견", "Opinion")
     y_start = pdf.get_y()
     lw, rw, gap = 112, 68, 6
     pdf.set_xy(L, y_start)
-    font("B", 6.8, "#ffffff"); pdf.set_fill_color(*_rgb(INK if text.get("ai") else "#7b8794"))
-    pdf.cell(pdf.get_string_width(text["by"]) + 5, 4.6, text["by"], fill=True, align="C", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
-    pdf.ln(1.5)
     para(text["headline"], w=lw, x=L, size=10, style="B", color=INK, h=5.2)
     pdf.ln(1)
     for s_ in text["summary"]:
@@ -824,6 +1285,20 @@ def to_pdf(doc: dict, text: dict) -> bytes:
     pdf.set_y(y_start + 5)
     kv_table(doc["snapshot"], x=L + lw + gap, w=rw)
     pdf.set_y(max(y_left, pdf.get_y()) + 2)
+
+    # ── 주요 판단 근거, 결론이 달라지는 조건 ──
+    h2("R", "주요 판단 근거", "Key Considerations")
+    for i, (t_, x_) in enumerate(doc["reasons"]):
+        need(height_of(x_, W - 8, 8.3) + 9)
+        y = pdf.get_y()
+        pdf.set_fill_color(*_rgb(INK)); pdf.rect(L, y + 0.2, 4.2, 4.2, style="F", round_corners=True, corner_radius=0.6)
+        pdf.set_xy(L, y + 0.2); font("B", 7, "#ffffff"); pdf.cell(4.2, 4.2, str(i + 1), align="C")
+        pdf.set_y(y); para(t_, w=W - 8, x=L + 7, size=8.6, style="B", color=INK)
+        para(x_, w=W - 8, x=L + 7, size=8.3)
+        pdf.ln(1.6)
+    h2("C", "결론이 달라지는 조건", "What Could Change the Conclusion")
+    for b in (doc["triggers"], doc["watch"]):
+        need((len(b["rows"]) + 1) * 6.2 + 9); block_title(b["title"]); table(b)
 
     # ── 단계별 ──
     for s in doc["sections"]:
@@ -853,13 +1328,32 @@ def to_pdf(doc: dict, text: dict) -> bytes:
         pdf.set_y(y); para(a, w=W - 8, x=L + 7, size=8.3)
         pdf.ln(1.2)
 
-    need(40)
-    pdf.ln(2)
-    pdf.set_draw_color(*_rgb("#d9e4ee")); pdf.line(L, pdf.get_y(), L + W, pdf.get_y()); pdf.ln(2)
-    para("유의사항", size=8, style="B", color=INK)
-    for n_ in doc["notes"]:
-        para("· " + n_, size=7.4, color="#5d6b79", h=3.9)
-    pdf.ln(1)
-    para(f"해석 문장: {text['by']}. 표와 그래프의 숫자는 모두 웹앱이 계산한 값이며, 해석 문장에는 이 보고서에 있는 숫자만 쓰도록 확인했습니다. "
-         "가정의 근거와 출처는 웹앱 7단계 '가정·한계·출처'에 있습니다.", size=7.4, color="#5d6b79", h=3.9)
+    def notes():
+        need(40)
+        pdf.ln(2)
+        pdf.set_draw_color(*_rgb("#d9e4ee")); pdf.line(L, pdf.get_y(), L + W, pdf.get_y()); pdf.ln(2)
+        para("유의사항", size=8, style="B", color=INK)
+        for n_ in doc["notes"]:
+            para("· " + n_, size=7.4, color="#5d6b79", h=3.9)
+        pdf.ln(1)
+        para("표와 그래프의 숫자는 모두 웹앱이 계산한 값입니다. 해석 문장은 이 숫자를 바탕으로 자동으로 작성했으며, 보고서에 있는 숫자만 쓰도록 확인했습니다. "
+             "가정의 근거와 출처는 웹앱 7단계 '가정·한계·출처'에 있습니다.", size=7.4, color="#5d6b79", h=3.9)
+        para("보고서의 순서는 국내 신용평가사 평가보고서의 구성(평가 개요, 주요 지표, 평가 의견, 주요 등급논리, 등급변동요인, 유의사항, 등급 정의)을 참고했습니다. "
+             "순서만 참고했으며, 이 보고서는 신용등급이나 신용평가 의견이 아닙니다.", size=7.4, color="#5d6b79", h=3.9)
+
+    notes()
+    h2("D", "지표와 용어의 정의", "Definitions")
+    for a_, b_ in doc["glossary"]:
+        hh = max(height_of(b_, W - 44, 7.6, "", 4.0), 4.0)
+        need(hh + 2)
+        y = pdf.get_y()
+        pdf.set_xy(L, y); font("B", 7.6, INK); pdf.cell(42, 4.0, a_)
+        pdf.set_xy(L + 44, y); font("", 7.6, "#3b4a59"); pdf.multi_cell(W - 44, 4.0, b_, align="L", new_x=XPos.LMARGIN, new_y=YPos.NEXT, wrapmode="WORD")
+        pdf.set_y(y + hh + 1.2)
+    if doc.get("appendix"):
+        pdf.add_page()
+        h2("B", "부록: 전체 표", "Appendix", "본문에 싣지 않은 단계별 표 전체")
+        for b in doc["appendix"]:
+            need(26); block_title(b["title"]); table(b)
     return bytes(pdf.output())
+
