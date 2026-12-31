@@ -305,7 +305,7 @@ def build(T: dict, D: dict, C: dict, cfg: dict, setup: dict, data_name: str, mon
         psi_rows = [[str(r["변수"]), f"{float(r['PSI']):.2f}", str(r["판정"])] for _, r in month["psi"].head(5).iterrows()]
         top_rows = [[num(r["rank"]), str(r["id"]), r["stage"], pct(r["p"]), money(r["bill"]), money(r["gain"]), r["why"]] for r in month["rows"]]
         sec.append(dict(id="month", no="06", title="이번 달 관리 명단", en="Action List", step=f"6단계 이번 달 관리 명단 · {month_name}", blocks=[
-            dict(type="kv", title="이번 달 연락 계획", rows=[("확률을 계산한 고객", f"{num(month['n'])}명 (올린 파일 {num(month['n'] + month['lack'])}명 중 정보 부족 {num(month['lack'])}명 제외)" if month["lack"] else f"{num(month['n'])}명 (정보 부족으로 뺀 고객 없음)"), ("문자·앱 알림 대상", f"{num(month['sms'])}명 (그중 지금 연체가 아닌 고객 {num(month['sms_ok'])}명)"),
+            dict(type="kv", title="이번 달 연락 계획", rows=[("이번 달 파일의 고객", f"{num(month['n'] + month['lack'])}명"), ("정보 부족으로 뺀 고객", f"{num(month['lack'])}명"), ("확률을 계산한 고객", f"{num(month['n'])}명"), ("문자·앱 알림 대상", f"{num(month['sms'])}명 (그중 지금 연체가 아닌 고객 {num(month['sms_ok'])}명)"),
                                                        ("담당자 개별 안내 대상", f"{num(month['call'])}명 (한도 {num(month['K'])}명)"), ("기대 절감액", m(month["saving"])),
                                                        ("현재 방식의 기대 절감액", m(month["cur_saving"])), ("분포 변화 판정", f"{month['verdict']} ({month['worst']} PSI {month['worst_psi']:.2f})")]),
             dict(type="hbar", title=f"연락 단계별 인원 (이번 달 {num(month['n'])}명)", unit="명", color=BLUE,
@@ -470,6 +470,7 @@ def ai_facts(doc: dict) -> dict:
         b = doc[key]
         out[b["title"]] = [dict(zip(b["head"], r)) for r in b["rows"]]
     out["주요 판단 근거"] = [f"{t}: {x}" for t, x in doc["reasons"]]
+    out["용어"] = {a: b for a, b in doc["glossary"] if a in ("cut-off", "예상 절감액", "기대 절감액", "현재 방식 · 제안 방식")}
     out["유의사항"] = doc["notes"]
     return out
 
@@ -488,7 +489,9 @@ def make_prompt(doc: dict) -> str:
         "7. 쉬운 우리말, '~합니다' 문체로 씁니다. 전문 용어는 처음 나올 때 괄호로 짧게 풀이합니다. 한 문장에는 한 가지 내용만 담습니다.\n"
         "8. 이 서비스는 연락 수단을 '문자'와 '개별 안내'라고 부릅니다. '조기경보', '부도', '전화', '가설'이라는 말은 쓰지 않습니다.\n"
         "9. 이모지, 마크다운 기호(*, #)를 쓰지 않습니다.\n"
-        "10. 아래 JSON 형식으로만 답합니다. 다른 글은 붙이지 않습니다.\n\n"
+        "10. 제안 방식은 cut-off로 대상을 정하지 않습니다. 고객별 기대 절감액이 큰 순서로 문자와 개별 안내를 배정합니다. cut-off와 제안 방식을 한 문장에서 연결하지 않습니다.\n"
+        "11. 한 문장에는 표의 한 줄에서 나온 숫자만 씁니다. 서로 다른 줄의 숫자를 빼거나 더해 설명하지 않습니다. 분할 비율은 표에 적힌 표기 그대로 씁니다.\n"
+        "12. 아래 JSON 형식으로만 답합니다. 다른 글은 붙이지 않습니다.\n\n"
         "[답 형식]\n"
         '{"headline": "가장 중요한 결론 한 문장",\n'
         ' "summary": ["핵심 요약 문장 3~4개"],\n'
@@ -668,6 +671,10 @@ def check_sentence(sent: str, units: dict, doc: dict) -> str | None:
         return "결과와 반대"
     if "현재 방식" in sent and S["diff"] > 0 and re.search(r"현재 방식[이가은는]? ?(더 큽|더 낫|더 유리|더 우수|앞섭|앞서)", sent):
         return "결과와 반대"
+    if "cut-off" in sent and "제안 방식" in sent:
+        return "cut-off와 제안 방식을 연결"                    # 제안 방식은 cut-off가 아니라 기대 절감액 순서로 대상을 정함
+    if re.search(r"(?<![\d,.])(\d[\d,]*)\s*명 중[^.]*제외[^.]*?(?<![\d,.])\1\s*명", sent) or re.search(r"\d+\s*대\s*\d+", sent):
+        return "표와 다른 표현"                               # 'N명 중 ... 제외한 N명', '60대 20' 같은 잘못된 풀이
     chosen = doc["v"]["chosen"]
     if ("최종" in sent or "골랐" in sent or "선택" in sent) and not any(mn in sent for mn in _MODELS if mn in chosen) and any(mn in sent for mn in _MODELS if mn not in chosen):
         return "최종 모형이 다름"
