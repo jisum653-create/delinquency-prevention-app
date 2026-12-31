@@ -36,7 +36,7 @@ import engine as core
 
 BLUE, ORANGE, AQUA, GRAY, INK = "#5aaae8", "#f29b6c", "#4fc4a8", "#c5cbd3", "#16324a"
 KST = timezone(timedelta(hours=9))
-GEMINI_MODEL = "gemini-3.8-flash"          # 기본 모델. 비밀 값 GEMINI_MODEL로 바꿀 수 있고, 없는 모델이면 쓸 수 있는 모델을 찾아 다시 시도함
+GEMINI_MODEL = "gemini-3.5-flash-lite"    # 빠르고 가벼운 안정 버전(2026.11 공식 모델 목록). 배포 앱에서 실제 키로 확인: 3.8-flash는 혼잡(503)이 잦았음
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta"
 BANNED = ["조기경보", "조기 경보", "부도", "전화", "가설"]     # 이 서비스에서 쓰지 않는 표현
 # 과장하거나 단정하는 말. 해석 문장에 들어 있으면 그 문장을 쓰지 않는다
@@ -450,7 +450,7 @@ def _err(e: urllib.error.HTTPError) -> tuple[int, str]:
     return e.code, msg
 
 
-FALLBACK_MODELS = ("gemini-3.5-flash-lite", "gemini-3.6-flash", "gemini-3.1-flash-lite")   # 2026.11 공식 모델 목록의 안정 버전(빠른 순)
+FALLBACK_MODELS = ("gemini-3.1-flash-lite", "gemini-3.6-flash", "gemini-3.8-flash")   # 첫 모델이 안 될 때 차례로 넘어갈 안정 버전
 
 
 def _other_models(base: str, key: str, timeout: float, tried: list[str]) -> list[str]:
@@ -479,7 +479,7 @@ def _bodies(prompt: str, model: str, as_json: bool = True) -> list[dict]:
     return out
 
 
-def call_gemini(prompt: str, key: str, model: str = GEMINI_MODEL, timeout: int = 35, base: str = GEMINI_URL,
+def call_gemini(prompt: str, key: str, model: str = GEMINI_MODEL, timeout: int = 25, base: str = GEMINI_URL,
                 log: list | None = None, waits: tuple = (2,), budget: float = 65.0, as_json: bool = True) -> tuple[str, str]:
     """Gemini에 물어보고 (답 글, 실제로 쓴 모델 이름)을 돌려준다. 실패하면 GeminiError.
     서버가 혼잡하다고 답하면(500·502·503·504) 잠깐 기다렸다가 한 번 더 묻고, 그래도 안 되거나 답이 늦으면 더 가벼운 모델로 넘어간다.
