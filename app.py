@@ -563,8 +563,58 @@ if DIAG:                                           # 점검용 연결 시험: �
 
 def report_key(inc_month: bool, author: str, appendix: bool) -> str:
     """데이터·설정·보고서 옵션이 바뀌면 달라지는 값 → 달라지면 보고서를 다시 만들어야 함"""
+    picks = report_picks()
+    extra = st.session_state.get("rep_extra") if (picks.get("e_pick") or picks.get("e_draw")) else None    # 직접 고른 그래프를 넣을 때만 그 설정이 보고서에 영향을 줌
     return hashlib.md5(repr((data_key(), sorted(cfg.items()), st.session_state.get("month_name") if inc_month else None,
-                             st.session_state.get("month_K_saved") if inc_month else None, author, appendix)).encode()).hexdigest()
+                             st.session_state.get("month_K_saved") if inc_month else None, author, appendix, sorted(picks.items()), extra)).encode()).hexdigest()
+
+
+def report_picks() -> dict:
+    """보고서에 넣을 항목(체크 표시). 처음에는 기본 보고서의 항목만 켜져 있음"""
+    pick = st.session_state.setdefault("rep_pick", rpt.default_picks())
+    for k, d in rpt.default_picks().items():
+        pick.setdefault(k, d)
+    return pick
+
+
+def _reset_picks(sec_ids: tuple, where: str):
+    pick = report_picks()
+    for sid in sec_ids:
+        for k, _, d in rpt.ITEMS[sid]:
+            pick[k] = d
+            st.session_state[f"pk_{where}_{k}"] = d
+
+
+def report_panel(sec_id: str, step_no: int, where: str = "step"):
+    """단계 화면 아래의 '보고서에 넣을 내용'. 기본 보고서에 들어가는 항목은 처음부터 체크되어 있고, 추가 항목은 체크하면 보고서에 더 들어감"""
+    pick = report_picks()
+    items = rpt.ITEMS[sec_id]
+    extra = st.session_state.get("rep_extra") or {}
+    with st.container(border=True):
+        head = st.empty()
+        if where == "step":
+            st.caption("체크한 항목이 **8. 분석 보고서**의 이 단계 부분에 들어갑니다. 기본 보고서에 들어가는 항목은 처음부터 체크되어 있습니다. 추가 항목은 체크하면 더 들어가고, 기본 항목도 체크를 풀면 빠집니다.")
+        a, b = st.columns(2)
+        with a:
+            st.markdown("<span class='kw'>기본 보고서에 들어가는 항목</span>", unsafe_allow_html=True)
+            for k, name, d in items:
+                if d:
+                    pick[k] = st.checkbox(name, value=bool(pick.get(k, d)), key=f"pk_{where}_{k}")
+        with b:
+            st.markdown("<span class='kw'>추가할 수 있는 항목</span>", unsafe_allow_html=True)
+            for k, name, d in items:
+                if not d:
+                    pick[k] = st.checkbox(name, value=bool(pick.get(k, d)), key=f"pk_{where}_{k}")
+            if sec_id == "explore":
+                d_ = extra.get("draw") or {}
+                var_txt = core.kor(extra["rate_var"]) if extra.get("rate_var") else "아직 고르지 않음"
+                draw_txt = (d_.get("kind", "") + " · " + (d_.get("line") if d_.get("kind") == "선 그래프" else core.kor(d_["x"]) + (f", {core.kor(d_['y'])}" if d_.get("kind") == "산점도" and d_.get("y") else ""))) if d_.get("kind") and (d_.get("x") or d_.get("line")) else "아직 그리지 않음"
+                st.caption(f"지금 고른 변수: {var_txt} · 지금 그린 그래프: {draw_txt}. 2단계의 탭에서 바꾸면 보고서에도 바뀐 것이 들어갑니다.")
+            if sec_id == "month" and st.session_state.get("month_bytes") is None:
+                st.caption("이번 달 파일을 올려야 이 단계의 항목이 보고서에 들어갑니다.")
+            st.button("이 단계를 기본 보고서로 되돌리기", key=f"pk_reset_{where}_{sec_id}", on_click=_reset_picks, args=((sec_id,), where))
+        n_on, n_add = sum(bool(pick[k]) for k, _, _ in items), sum(bool(pick[k]) for k, _, d in items if not d)
+        head.markdown(f"**보고서에 넣을 내용 · {step_no}단계** &nbsp; 선택 {n_on}개" + (f" (추가 항목 {n_add}개 포함)" if n_add else ""))
 
 
 def make_report(T: dict, D: dict, C: dict, inc_month: bool, author: str, appendix: bool) -> dict:
@@ -579,7 +629,10 @@ def make_report(T: dict, D: dict, C: dict, inc_month: bool, author: str, appendi
         if month and st.session_state.get("month_K_saved") is None:
             st.session_state["month_K_saved"] = int(month["K"])    # 6단계를 거치지 않았으면 기본 인원으로 남겨 둠(나중에 6단계를 열어도 같은 보고서로 인정)
     doc = rpt.build(T, D, C, cfg, setup, st.session_state["train_name"], lambda v: money_fmt().format(conv(v)), U,
-                    month=month, month_name=st.session_state.get("month_name", ""), author=author.strip())
+                    month=month, month_name=st.session_state.get("month_name", ""), author=author.strip(),
+                    picks=dict(report_picks()), extra=st.session_state.get("rep_extra"))
+    if doc.get("skipped"):                        # 체크했지만 만들 수 없던 추가 항목(예: 2단계에서 그래프를 아직 고르지 않음)
+        warn = (warn + " " if warn else "") + "체크한 추가 항목 중 만들 수 없어 뺀 것: " + ", ".join(doc["skipped"]) + ". 2단계에서 변수와 그래프를 먼저 골라 주세요."
     text, info = rpt.rule_text(doc), dict(kind="nokey")
     key, model_name = gemini_secret()
     if key:
@@ -1008,6 +1061,8 @@ elif page == PAGES[0]:
         except Exception as e:
             st.error(f"이 파일로는 학습할 수 없습니다. {e} "
                      f"지금은 고객 {len(clean):,}명(연체 {int(clean[tgt].sum()):,}명, 정상 {int((clean[tgt] == 0).sum()):,}명)입니다.")
+        st.write("")
+        report_panel("data", 1)
 
 
 # ══════════════════════════════════════════════════════════════
@@ -1022,6 +1077,13 @@ elif page == PAGES[1]:
         cands = [c for c in core.CANDIDATES if c in F.columns]
         in_model = set(setup["features"])
         label = lambda c: core.kor(c) + ("" if c in in_model else " (모형에 넣지 않은 변수)")
+        # 다른 단계에 다녀와도 고른 변수와 직접 그린 그래프가 그대로 남게 함(보고서의 추가 항목이 이 선택을 씀)
+        saved = st.session_state.get("rep_extra") or {}
+        sd = saved.get("draw") or {}
+        for k_, v_, ok_ in [("rate_var", saved.get("rate_var"), cands), ("g_kind", sd.get("kind"), None), ("g_x", sd.get("x"), cands), ("g_y", sd.get("y"), cands), ("g_bins", sd.get("bins"), None),
+                            ("g_trim", sd.get("trim"), None), ("g_split", sd.get("split"), None), ("g_bar", sd.get("bar"), None), ("g_line", sd.get("line"), None)]:
+            if v_ is not None and k_ not in st.session_state and (ok_ is None or v_ in ok_):
+                st.session_state[k_] = v_
         k = st.columns(4)
         card(k[0], "학습용 고객", f"{len(F):,}명", f"전체의 {100 - setup['valid_pct'] - setup['test_pct']}%")
         card(k[1], "학습용 평균 연체율", f"{base:.2%}", "그래프의 점선")
@@ -1205,6 +1267,13 @@ elif page == PAGES[1]:
                 tooltip=["이름:N", alt.Tooltip("상관계수:Q", format=".2f")]).properties(height=max(120, 28 * len(cr)))
             st.altair_chart(ch, width="stretch")
             st.caption("상관계수는 직선 관계만 보여 줍니다. 관련이 있다는 뜻이지 원인이라는 뜻은 아닙니다.")
+
+        # 지금 고른 변수와 직접 그린 그래프를 기억해 둠(보고서의 추가 항목에 씀)
+        ss = st.session_state
+        ss["rep_extra"] = dict(rate_var=ss.get("rate_var"), draw=dict(kind=ss.get("g_kind"), x=ss.get("g_x"), y=ss.get("g_y"), bins=ss.get("g_bins", 30), trim=ss.get("g_trim", True),
+                                                                     split=ss.get("g_split", True), bar=ss.get("g_bar", "고객 수"), line=ss.get("g_line", "월별 연체 중인 고객 비율")))
+        st.write("")
+        report_panel("explore", 2)
 
 
 # ══════════════════════════════════════════════════════════════
@@ -1499,6 +1568,8 @@ elif page == PAGES[2]:
             be = float(core.breakeven_prob(np.array([ex_e]), C)[0])
             st.info(esc(f"**이 가정의 뜻** · 청구액이 {money(ex_e)}(중앙값)인 고객은 연체 확률이 {be:.2%} 이상이면 개별 안내하는 것이 이득입니다. "
                         "청구액이 클수록 이 기준은 낮아집니다. 그래서 확률만이 아니라 금액까지 함께 봅니다."))
+        st.write("")
+        report_panel("prep", 3)
 
 
 # ══════════════════════════════════════════════════════════════
@@ -1657,6 +1728,8 @@ elif page == PAGES[3]:
             tune_tab("tree")
         with t_mlp:
             tune_tab("mlp")
+        st.write("")
+        report_panel("model", 4)
 
 
 elif page == PAGES[4]:
@@ -1780,6 +1853,8 @@ elif page == PAGES[4]:
         n_win = int((sens[f"차이({U})"] > 0).sum())
         st.info(f"**해석** · {len(sens)}가지 가정 중 {n_win}가지에서 제안 방식의 예상 절감액이 더 큽니다. 절감액의 크기는 가정에 따라 크게 달라지므로 금액 자체를 약속할 수는 없습니다. "
                 "개별 안내 효과가 문자와 같다면(1배) 개별 안내는 하지 않고 문자만 보내는 것이 낫습니다.")
+        st.write("")
+        report_panel("strategy", 5)
 
 
 # ══════════════════════════════════════════════════════════════
@@ -1805,6 +1880,7 @@ elif page == PAGES[5]:
                 st.session_state.update(month_K_saved=None, month_bytes=sample_bytes("sample_this_month_shift.csv"), month_name="예시: 분포가 달라진 가상 상황")
         if st.session_state.get("month_bytes") is None:
             st.info("이번 달 고객 파일을 올리거나 예시를 선택해 주세요.")
+            report_panel("month", 6)
             st.stop()
         try:
             new_raw = read_bytes(st.session_state["month_bytes"], st.session_state["month_name"])
@@ -1885,6 +1961,8 @@ elif page == PAGES[5]:
             st.altair_chart((bar + rules).properties(height=26 * len(psi) + 40), width="stretch")
         with b:
             table(psi, {"PSI": "{:.2f}"}, height=26 * len(psi) + 60)
+        st.write("")
+        report_panel("month", 6)
 
 
 # ══════════════════════════════════════════════════════════════
@@ -1968,28 +2046,40 @@ elif page == PAGES[7]:
             st.caption("올린 고객 파일의 내용은 보고서와 엑셀 파일을 만드는 데만 쓰고 저장하지 않습니다.")
         with right:
             st.markdown("#### 보고서에 들어가는 내용")
-            table(pd.DataFrame([
-                ("머리띠·핵심 지표", "최종 모형, 예상 절감액, 연락 대상, cut-off", "전체"),
-                ("분석 개요", "제안 방식과 현재 방식을 한 표로 비교", "5단계"),
-                ("주요 지표", "최종 모형의 학습용·검증용·평가용 성과를 나란히", "4단계"),
-                ("분석 의견", "결론 한 문장과 요약 3~4줄", "전체"),
-                ("주요 판단 근거", "결론을 뒷받침하는 근거 4가지. 소제목이 곧 결론", "2~5단계"),
-                ("결론이 달라지는 조건", "가정이 달라질 때의 예상 절감액과 판정, 다시 점검할 조건", "5~6단계"),
-                ("01 데이터 현황", "고객 수, 연체율, 빈칸, 분할 결과, 세트별 연체율 그래프", "1단계"),
-                ("02 데이터 탐색", "연체 개월별 연체율, 연체와 관련이 큰 변수(상관계수), 주목할 고객군", "2단계"),
-                ("03 전처리·변수·가정", "결측치·이상치·인코딩, 변수 유형, 겹침 정도(VIF), 비용·효과 가정", "3단계"),
-                ("04 모형 학습과 비교", "세 모형 비교, 학습용·평가용 성과, 혼동행렬, 영향이 큰 변수", "4단계"),
-                ("05 cut-off와 전략 비교", "두 실수의 비용, cut-off별 지표와 비용, 현재 방식 대 제안 방식, 안내 인원별 절감액", "5단계"),
-                ("06 이번 달 관리 명단", "연락 단계별 인원, 기대 절감액, 개별 안내 상위 10명, 분포 변화 점검", "6단계"),
-                ("할 일·유의사항·용어 정의", "담당자가 할 일 3가지, 결과의 한계, 지표와 용어의 뜻", "7단계"),
-                ("부록: 전체 표", "변수 목록, 세트별 혼동행렬, 계수 전체, cut-off 0.01~0.90 비교, 개별 안내 대상 전체", "1~6단계"),
-                ("엑셀 파일", "위 표를 포함한 단계별 표 전체를 시트별로. 이번 달 명단은 전체 고객", "1~6단계"),
-            ], columns=["구성", "내용", "단계"]))
-            st.caption("01~06 단계마다 그 단계의 표와 그래프, '읽는 법', 해석 문장이 차례로 들어갑니다. 내용은 모두 올린 데이터로 계산한 결과입니다.")
+            pick = report_picks()
+            steps_ = [("01 데이터 현황", "data", "1단계"), ("02 데이터 탐색", "explore", "2단계"), ("03 전처리·변수·가정", "prep", "3단계"),
+                      ("04 모형 학습과 비교", "model", "4단계"), ("05 cut-off와 전략 비교", "strategy", "5단계"), ("06 이번 달 관리 명단", "month", "6단계")]
+
+            def _sec_txt(sid):
+                on = [nm for k, nm, d in rpt.ITEMS[sid] if pick.get(k, d)]
+                add = sum(1 for k, _, d in rpt.ITEMS[sid] if not d and pick.get(k, d))
+                return (", ".join(on) if on else "선택한 항목 없음 (해석만 들어감)"), f"{len(on)}개" + (f" (추가 {add})" if add else "")
+
+            table(pd.DataFrame(
+                [("머리띠·핵심 지표", "최종 모형, 예상 절감액, 연락 대상, cut-off", "전체", "고정"),
+                 ("분석 개요", "제안 방식과 현재 방식을 한 표로 비교", "5단계", "고정"),
+                 ("주요 지표", "최종 모형의 학습용·검증용·평가용 성과를 나란히", "4단계", "고정"),
+                 ("분석 의견", "결론 한 문장과 요약. 세 모형의 성과를 짧게 비교한 뒤 최종 모형과 선택 이유를 말함", "전체", "고정"),
+                 ("주요 판단 근거", "결론을 뒷받침하는 근거 4가지. 소제목이 곧 결론", "2~5단계", "고정"),
+                 ("결론이 달라지는 조건", "가정이 달라질 때의 예상 절감액과 판정, 다시 점검할 조건", "5~6단계", "고정")]
+                + [(nm, _sec_txt(sid)[0], st_, _sec_txt(sid)[1]) for nm, sid, st_ in steps_]
+                + [("할 일·유의사항·용어 정의", "담당자가 할 일 3가지, 결과의 한계, 지표와 용어의 뜻", "7단계", "고정"),
+                   ("부록: 전체 표", "변수 목록, 세트별 혼동행렬, 계수 전체, cut-off 0.01~0.90 비교, 개별 안내 대상 전체", "1~6단계", "왼쪽에서 선택"),
+                   ("엑셀 파일", "단계별 표 전체를 시트별로. 이번 달 명단은 전체 고객", "1~6단계", "고정")],
+                columns=["구성", "내용", "단계", "선택"]), height=420)
+            with st.expander("01~06 단계에 지금 들어가는 항목 전체 보기"):
+                for nm, sid, st_ in steps_:
+                    st.markdown(f"**{nm}** ({_sec_txt(sid)[1]}) · {_sec_txt(sid)[0]}")
+            st.caption("01~06 단계마다 체크한 표와 그래프가 들어가고, 끝에 '읽는 법'과 '해석'이 나란히 붙습니다. 내용은 모두 올린 데이터로 계산한 결과입니다. "
+                       "넣을 항목은 각 단계 화면 아래의 **보고서에 넣을 내용**이나 바로 아래에서 고를 수 있습니다.")
             st.caption("지금 화면의 설정(분할 비율, 변수, 비용·효과 가정, 금액 단위)이 그대로 반영됩니다. 설정을 바꾸면 보고서를 다시 만들어 주세요.")
             st.caption(f"보고서의 순서는 신용 분야에서 익숙한 국내 신용평가사 평가보고서의 구성(평가 개요, 주요 지표, 평가 의견, 주요 등급논리, 등급변동요인, 유의사항, 등급 정의)을 참고했습니다. "
                        f"순서만 참고했으며 이 보고서는 신용등급이나 신용평가 의견이 아닙니다. 참고한 자료는 **{PAGES[6]}** 의 출처에 있습니다.")
 
+        with st.expander("보고서에 넣을 내용 한 번에 고르기 (1~6단계)"):
+            st.caption("각 단계 화면 아래의 체크 표시와 같은 내용입니다. 기본 보고서에 들어가는 항목은 처음부터 체크되어 있습니다. 여기서 바꾸면 단계 화면에도 똑같이 반영됩니다.")
+            for i_, sid_ in enumerate(rpt.SECTION_IDS):
+                report_panel(sid_, i_ + 1, where="all")
         if st.button("보고서 만들기", type="primary"):
             with st.spinner("단계별 결과와 표를 모으고 해석 문장을 작성하는 중입니다. 길면 1분쯤 걸립니다..."):
                 st.session_state["report"] = make_report(T, D, C, inc_month, author, appendix)
