@@ -51,7 +51,7 @@
 ## 해석 문장 (자동 작성)
 보고서의 해석 문장은 표의 숫자를 바탕으로 자동으로 작성합니다. 화면에는 따로 표시하지 않고 뒤에서 실행합니다.
 
-- 키가 없으면 정해진 틀로 문장을 만듭니다. 키가 있으면 Google Gemini API로 문장을 쉬운 말로 다듬습니다. **키는 코드나 저장소에 적지 않습니다.**
+- 결론 한 문장과 핵심 요약은 항상 코드가 계산한 문장을 씁니다(가장 먼저 읽는 곳이라 표현이 흔들리지 않게). 단계별 '해석'과 할 일은 키가 없으면 정해진 틀로 만들고, 키가 있으면 Google Gemini API로 쉬운 말로 다듬습니다. **키는 코드나 저장소에 적지 않습니다.**
 - 키 등록: [Google AI Studio](https://aistudio.google.com/apikey)에서 키를 만들고, Streamlit Community Cloud의 앱 ⋮ → Settings → Secrets에 아래 한 줄을 넣습니다. 내 컴퓨터에서는 `.streamlit/secrets.toml`(저장소에 올리지 않음)이나 환경 변수에 넣습니다.
   ```toml
   GEMINI_API_KEY = "여기에_발급받은_키"

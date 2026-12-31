@@ -965,17 +965,15 @@ def make_prompt(doc: dict) -> str:
         "9. 이모지, 마크다운 기호(*, #)를 쓰지 않습니다.\n"
         "10. 제안 방식은 cut-off로 대상을 정하지 않습니다. 고객별 기대 절감액이 큰 순서로 문자와 개별 안내를 배정합니다. cut-off와 제안 방식을 한 문장에서 연결하지 않습니다.\n"
         "11. 서로 다른 줄의 숫자를 빼거나 더해 설명하지 않습니다. 한 문장에는 표의 한 줄에서 나온 숫자만 쓰되, 같은 지표를 모형별로 나란히 적는 문장은 괜찮습니다. 분할 비율은 표에 적힌 표기 그대로 씁니다.\n"
-        "12. summary의 한 문장과 sections의 model에서는 [모형 비교]의 세 모형(로지스틱 회귀, 의사결정나무, 신경망) 이름을 모두 적어 평가용 AUC와 검증용 예상 절감액을 짧게 비교한 다음, 최종 모형과 선택 이유를 말합니다. "
+        "12. sections의 model에서는 [모형 비교]의 세 모형(로지스틱 회귀, 의사결정나무, 신경망) 이름을 모두 적어 평가용 AUC와 검증용 예상 절감액을 짧게 비교한 다음, 최종 모형과 선택 이유를 말합니다. "
         "선택 이유는 [최종 모형 선택 이유]에 적힌 내용만 씁니다. 최종 모형이 아닌 모형을 더 낫다고 평가하지 않습니다.\n"
         "13. sections의 각 해석은 그 단계의 표와 그래프에서 나온 결과가 이 데이터에서 무엇을 뜻하는지 풀어 씁니다. 용어의 뜻이나 그래프 보는 방법은 따로 적혀 있으므로 되풀이하지 않습니다.\n"
         "14. 표의 칸 이름과 값을 그대로 이어 붙이지 말고 자연스러운 문장으로 씁니다. 한 부분 안에서 같은 숫자를 두 번 말하지 않습니다. "
         "값을 채운 고객이 0명이면 결측치를 '채웠다'고 쓰지 말고 빈칸이 없어 채운 값이 없다고 씁니다. 이번 달 파일의 고객 수를 '명단 인원'이라고 부르지 않습니다.\n"
         "15. 아래 JSON 형식으로만 답합니다. 다른 글은 붙이지 않습니다.\n\n"
         "[답 형식]\n"
-        '{"headline": "가장 중요한 결론 한 문장",\n'
-        ' "summary": ["핵심 요약 문장 3~4개"],\n'
-        ' "sections": {"data": "데이터 현황 해석 3~4문장", "explore": "데이터 탐색 해석 3~5문장", "prep": "전처리·변수·가정 해석 3~4문장",\n'
-        '              "model": "세 모형 비교와 최종 모형 해석 4~5문장", "strategy": "cut-off와 전략 비교 해석 4~5문장", "month": "이번 달 관리 명단 해석 3~4문장"},\n'
+        '{"sections": {"data": "데이터 현황 해석 3~4문장", "explore": "데이터 탐색 해석 3~5문장", "prep": "전처리·변수·가정 해석 3~4문장",\n'
+        '  "model": "세 모형 비교와 최종 모형 해석 4~5문장", "strategy": "cut-off와 전략 비교 해석 4~5문장", "month": "이번 달 관리 명단 해석 3~4문장"},\n'
         ' "actions": ["담당자가 이번 달에 할 일 3개"]}\n\n'
         "[분석 결과]\n" + json.dumps(ai_facts(doc), ensure_ascii=False, indent=1))
 
@@ -1183,7 +1181,7 @@ def check_sentence(sent: str, units: dict, doc: dict) -> str | None:
 
 def parse_ai(raw: str, doc: dict) -> tuple[dict, list]:
     """Gemini 답(JSON)을 읽어 부분별 문장 목록으로 만들고, 한 문장씩 검사해 통과한 문장만 남긴다.
-    반환: (부분 이름 → 문장 목록, 뺀 문장과 이유 목록). 부분 이름: headline, summary/0.., sections/data.., actions/0.."""
+    반환: (부분 이름 → 문장 목록, 뺀 문장과 이유 목록). 부분 이름: sections/data.., actions/0.."""
     s = raw.strip()
     a, b = s.find("{"), s.rfind("}")
     if a < 0 or b <= a:
@@ -1195,9 +1193,7 @@ def parse_ai(raw: str, doc: dict) -> tuple[dict, list]:
     if not isinstance(ai, dict):
         raise GeminiError("Gemini 답을 읽을 수 없습니다(형식이 다름).")
     units = _unit_map(json.dumps(ai_facts(doc), ensure_ascii=False))
-    raw_parts = {"headline": ai.get("headline", "")}
-    for i, x in enumerate([x for x in (ai.get("summary") or []) if isinstance(x, str)][:5]):
-        raw_parts[f"summary/{i}"] = x
+    raw_parts = {}                                           # 결론·핵심 요약은 계산한 문장을 쓰므로 받지 않음(답에 있어도 읽지 않음)
     secs = ai.get("sections") if isinstance(ai.get("sections"), dict) else {}
     for k in SECTION_IDS:
         raw_parts[f"sections/{k}"] = secs.get(k, "") if isinstance(secs.get(k, ""), str) else ""
@@ -1265,12 +1261,7 @@ def verify_ai(parts: dict, doc: dict, key: str, model: str, base: str = GEMINI_U
 
 def assemble(parts: dict, fallback: dict) -> tuple[dict, int]:
     """통과한 문장으로 해석을 짜 맞춘다. 문장이 모자란 부분은 기본 해석을 쓴다. 반환: (해석, AI 문장을 쓴 부분의 수)"""
-    out, used = dict(fallback), 0
-    if parts.get("headline"):
-        out["headline"], used = parts["headline"][0], used + 1
-    summ = [" ".join(v) for k, v in sorted(parts.items()) if k.startswith("summary/") and v]
-    if len(summ) >= 2:
-        out["summary"], used = summ, used + 1
+    out, used = dict(fallback), 0                             # 결론 한 문장과 핵심 요약은 계산한 문장을 그대로 둠(가장 먼저 읽는 곳이라 표현이 흔들리지 않게)
     secs = dict(fallback["sections"])
     for k in SECTION_IDS:
         if parts.get(f"sections/{k}"):
@@ -1282,14 +1273,6 @@ def assemble(parts: dict, fallback: dict) -> tuple[dict, int]:
             secs["model"] = fallback["cmp"] + " " + secs["model"]
         if fallback["chosen"] not in secs["model"] or not re.search("최종|골랐|선택", secs["model"]):
             secs["model"] += " " + fallback["final"]
-        summ2 = list(out["summary"])
-        if not any(has(x) for x in summ2):                    # 분석 의견에도 비교 문장 하나
-            i = next((i for i, x in enumerate(summ2) if fallback["chosen"] in x and re.search("최종|골랐|선택", x)), None)
-            if i is None:
-                summ2.insert(min(2, len(summ2)), fallback["summary"][2])
-            else:
-                summ2[i] = fallback["summary"][2]
-            out["summary"] = summ2
     out["sections"] = secs
     acts = [" ".join(v) for k, v in sorted(parts.items()) if k.startswith("actions/") and v]
     if len(acts) >= 2:
